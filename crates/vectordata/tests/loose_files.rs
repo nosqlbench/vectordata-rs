@@ -152,19 +152,19 @@ fn two_files_for_one_role_are_refused_naming_both() {
 }
 
 /// **A truth computed against another base is refused (LF-9)**, at the
-/// row and column of the first index the base does not hold.
+/// row and position of the first index the base does not hold.
 #[test]
-fn a_truth_against_a_larger_base_is_refused_with_its_row_and_column() {
+fn a_truth_against_a_larger_base_is_refused_with_its_row_and_position() {
     let (_root, d) = dir("stale");
     fvecs(&d.join("base.fvecs"), &unit(10));
     fvecs(&d.join("query.fvecs"), &unit(3));
     ivecs(&d.join("gt.ivecs"), &[vec![0, 1], vec![2, 15], vec![3, 4]]);
     let err = infer_dir(&d).unwrap_err();
     assert!(matches!(err, InferError::Verification(_)), "{err}");
-    assert!(err.to_string().contains("row 1 column 1 holds 15, which names no base vector of 10 base vectors"), "{err}");
+    assert!(err.to_string().contains("row 1 position 1 holds 15, which names no base vector of 10"), "{err}");
     // The open says so too, rather than reading on.
     let open = TestDataGroup::load(d.to_str().unwrap()).unwrap_err().to_string();
-    assert!(open.contains("its files make no dataset") && open.contains("row 1 column 1"), "{open}");
+    assert!(open.contains("its files make no dataset") && open.contains("row 1 position 1"), "{open}");
 }
 
 /// **Names that disagree on the metric declare none**, and say so.

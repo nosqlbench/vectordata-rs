@@ -13,16 +13,29 @@
 //! | V2 | the queries have the base's dimension |
 //! | V3 | a ground truth has one row per query (equal, not at least) |
 //! | V4 | a ground truth's rows are not empty |
-//! | V5 | every ground-truth index names a base vector (`0..base count`); a filtered truth may also hold `-1` for a short row |
-//! | V6 | a ground truth's distances have its rows and its width |
+//! | V5 | every ground-truth row meets the [row definition](crate::ground_truth): neighbors before padding, the padding `-1`, each neighbor a base vector (`0..base count`) named once |
+//! | V6 | a ground truth's distances have its rows and its width, and are `+∞` exactly where its row is padding |
 //! | V7 | a declared `base_count` is the base's record count |
+//! | V10 | the filtered truths agree with the rows their predicates admit (`metadata_results`), and the profile's base starts at zero |
 //!
 //! V5 is the one check that proves the truth was computed against this
-//! base, and the only one that reads more than headers: one pass over
-//! `queries × k` indices, reported through [`VerifyProgress`]. Opening a
-//! view never runs these; a caller asks.
+//! base: one pass over `queries × k` indices, reported through
+//! [`VerifyProgress`]. It holds all three truths to one definition.
 //!
-//! (`docs/design/srd-loose-files-overlays-integrity.md` §5.1.)
+//! V10 is what ties a filtered truth to its predicate: one admitted row
+//! per query; a prefiltered row with exactly as many neighbors as its
+//! width and its predicate allow, every one of them admitted; a
+//! postfiltered row equal to the unfiltered row with what is not
+//! admitted removed. The admitted rows of a large profile run to tens
+//! of gigabytes, so by default every query's *depth* is checked and a
+//! spread of queries is checked for membership;
+//! [`FilteredRows::Every`] reads every admitted row. It runs only when
+//! the admitted rows are here, so verifying never fetches them.
+//!
+//! Opening a view never runs these; a caller asks.
+//!
+//! (`docs/design/srd-loose-files-overlays-integrity.md` §5.1,
+//! `docs/design/srd-ground-truth-rows.md`.)
 
 pub use veks_apicore::verify::*;
 
@@ -139,13 +152,7 @@ pub fn normalization<V: TestDataView + ?Sized>(view: &V) -> crate::Result<Normal
     })
 }
 
-/// The ground truths a profile may hold, with their distances, and
-/// whether a short row may end in the `-1` sentinel.
-const TRUTHS: [(&str, &str, bool); 3] = [
-    ("neighbor_indices", "neighbor_distances", false),
-    ("prefiltered_neighbor_indices", "prefiltered_neighbor_distances", true),
-    ("postfiltered_neighbor_indices", "postfiltered_neighbor_distances", true),
-];
+use crate::ground_truth::{ADMITTED_FACET, AdmittedRows, TruthKind, live_depth};
 
 /// Indices per scan block: 64 Ki.
 const SCAN_BLOCK: usize = 1 << 16;
@@ -229,7 +236,8 @@ pub(crate) fn verify_view<V: TestDataView + ?Sized>(
         }
     }
 
-    for (idx_key, dist_key, sparse) in TRUTHS {
+    for kind in TruthKind::ALL {
+        let (idx_key, dist_key) = (kind.indices_facet(), kind.distances_facet());
         if !present(idx_key) {
             continue;
         }
@@ -269,23 +277,69 @@ pub(crate) fn verify_view<V: TestDataView + ?Sized>(
         if rows > 0 && (k == 0 || k == crate::io::DIM_UNDEFINED) {
             fail(&mut report, Check::V4TruthWidth, idx_key, "has rows of no neighbors".to_string());
         }
-        // V6: distances to go with them.
+        // V6: distances to go with them. When they line up row for
+        // row they are read beside the indices below, to hold the
+        // padding of the two to each other.
+        let mut distances = None;
         if let Some((drows, dk)) = open(&mut report, dist_key) {
             report.checked.push(Check::V6Distances);
             if drows != rows {
                 fail(&mut report, Check::V6Distances, dist_key, format!("holds {drows} rows for the {rows} rows of {idx_key}"));
             } else if rows > 0 && dk != k {
                 fail(&mut report, Check::V6Distances, dist_key, format!("holds {dk} distances per row for the {k} neighbors of {idx_key}"));
+            } else {
+                distances = view.facet_as::<f64>(dist_key).ok();
             }
         }
-        // V5: every index names a base vector.
+        // V5: every row meets the row definition.
         let Some((base_n, _)) = base else { continue };
         if rows == 0 || k == 0 || k == crate::io::DIM_UNDEFINED {
             continue;
         }
         report.checked.push(Check::V5TruthIndices);
-        if let Some(found) = scan_indices(&*ids, base_n, sparse, &format!("scanning {idx_key}"), progress) {
-            fail(&mut report, Check::V5TruthIndices, idx_key, found);
+        let label = format!("scanning {idx_key}");
+        match scan_truth(&*ids, distances.as_deref(), base_n, &label, progress) {
+            None => {}
+            Some(TruthDefect::Indices(found)) => fail(&mut report, Check::V5TruthIndices, idx_key, found),
+            Some(TruthDefect::Distances(found)) => fail(&mut report, Check::V6Distances, dist_key, found),
+        }
+    }
+
+    // V10: the filtered truths against the rows their predicates admit.
+    if let Some((base_n, _)) = base {
+        let filtered: Vec<&str> = [TruthKind::Prefiltered, TruthKind::Postfiltered]
+            .into_iter()
+            .map(TruthKind::indices_facet)
+            .chain([ADMITTED_FACET])
+            .filter(|name| present(name))
+            .collect();
+        if !filtered.is_empty() {
+            report.checked.push(Check::V10FilteredCoherence);
+            let start = manifest
+                .get("base_vectors")
+                .and_then(|d| veks_apicore::view::facet_declared_window(d).ok())
+                .and_then(|w| w.0.first().map(|i| i.min_incl))
+                .unwrap_or(0);
+            if start != 0 {
+                // The facets are numbered consistently only from zero;
+                // nothing further about them can be checked.
+                for name in filtered {
+                    fail(
+                        &mut report,
+                        Check::V10FilteredCoherence,
+                        name,
+                        format!(
+                            "is declared on a profile whose base vectors start at {start} of their file;                              a filtered ground truth and its admitted rows are numbered consistently                              only for a base that starts at 0"
+                        ),
+                    );
+                }
+            } else if present(ADMITTED_FACET)
+                && view.open_facet_storage(ADMITTED_FACET).is_ok_and(|s| s.is_complete())
+            {
+                for (facet, found) in check_filtered(view, options, &present, base_n as u64, query.map(|q| q.0), progress) {
+                    fail(&mut report, Check::V10FilteredCoherence, facet, found);
+                }
+            }
         }
     }
 
@@ -337,18 +391,30 @@ pub(crate) fn verify_view<V: TestDataView + ?Sized>(
     report
 }
 
-/// Read every index of `ids` and return what is wrong with the first
-/// that names no base vector of `base`, or the read that failed.
-fn scan_indices(
+/// What a scan of a ground truth found wrong, and with which facet.
+enum TruthDefect {
+    /// A row of indices does not meet the row definition.
+    Indices(String),
+    /// A row of distances does not pad where its indices do.
+    Distances(String),
+}
+
+/// Read every row of `ids` and return what is wrong with the first
+/// that does not meet the row definition against `base` base vectors,
+/// or the read that failed. With `distances`, read row for row beside
+/// it, also the first slot whose distance is not `+∞` where the index
+/// is padding, or is `+∞` where it is not.
+fn scan_truth(
     ids: &dyn VectorReader<i64>,
+    distances: Option<&dyn VectorReader<f64>>,
     base: usize,
-    sparse: bool,
     label: &str,
     progress: &mut dyn VerifyProgress,
-) -> Option<String> {
+) -> Option<TruthDefect> {
     let (rows, k) = (ids.count(), ids.dim());
     let per_block = (SCAN_BLOCK / k).max(1);
     let mut block = vec![0i64; per_block * k];
+    let mut dist_block = vec![0f64; if distances.is_some() { per_block * k } else { 0 }];
     let mut done = 0usize;
     progress.report(label, 0, rows as u64);
     while done < rows {
@@ -356,22 +422,157 @@ fn scan_indices(
             Ok(0) => break,
             // A value the conversion to i64 refuses, or a short read, is
             // a failure of the facet, not an end of it.
-            Err(e) => return Some(format!("does not read: {e}")),
+            Err(e) => return Some(TruthDefect::Indices(format!("does not read: {e}"))),
             Ok(n) => n,
         };
-        let bad = block[..got * k].iter().position(|&id| !((0..base as i64).contains(&id) || (sparse && id == -1)));
-        if let Some(at) = bad {
-            progress.report(label, (done + at / k) as u64, rows as u64);
-            return Some(format!(
-                "row {} column {} holds {}, which names no base vector of {base} base vectors{}",
-                done + at / k,
-                at % k,
-                block[at],
-                if sparse { "" } else { "; only a filtered truth may hold the -1 sentinel" }
-            ));
+        let dist_rows = match distances {
+            Some(d) => match d.read_into(done, &mut dist_block[..got * k]) {
+                Ok(n) if n == got => Some(&dist_block[..got * k]),
+                Ok(n) => return Some(TruthDefect::Distances(format!("reads {n} rows at row {done} where the indices read {got}"))),
+                Err(e) => return Some(TruthDefect::Distances(format!("does not read: {e}"))),
+            },
+            None => None,
+        };
+        for (i, row) in block[..got * k].chunks_exact(k).enumerate() {
+            let at = done + i;
+            let depth = match live_depth(row, base as u64) {
+                Ok(depth) => depth,
+                Err(d) => {
+                    progress.report(label, at as u64, rows as u64);
+                    return Some(TruthDefect::Indices(format!("row {at} position {} {}", d.position, d.defect)));
+                }
+            };
+            if let Some(dists) = dist_rows {
+                let drow = &dists[i * k..(i + 1) * k];
+                if let Some(p) = (0..k).find(|&p| (p >= depth) != (drow[p] == f64::INFINITY)) {
+                    progress.report(label, at as u64, rows as u64);
+                    return Some(TruthDefect::Distances(if p >= depth {
+                        format!("row {at} position {p} holds {} where the indices hold padding; a padded slot's distance is +infinity", drow[p])
+                    } else {
+                        format!("row {at} position {p} holds +infinity where the indices name a neighbor")
+                    }));
+                }
+            }
         }
         done += got;
         progress.report(label, done as u64, rows as u64);
     }
     None
+}
+
+/// V10: hold the filtered truths to the rows their predicates admit.
+/// Returns the first thing wrong with each facet, by facet.
+///
+/// Every query's prefiltered depth is checked against its admitted
+/// count, which reads no admitted row. Membership — each prefiltered
+/// neighbor admitted, the postfiltered row equal to the filtered
+/// unfiltered row — is checked for a spread of queries, or for every
+/// one under [`FilteredRows::Every`], which also reads each admitted
+/// row whole to hold it to ascending order.
+fn check_filtered<V: TestDataView + ?Sized>(
+    view: &V,
+    options: &VerifyOptions,
+    present: &dyn Fn(&str) -> bool,
+    base_count: u64,
+    queries: Option<usize>,
+    progress: &mut dyn VerifyProgress,
+) -> Vec<(&'static str, String)> {
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let admitted = match AdmittedRows::open_any_window(view) {
+        Ok(a) => a,
+        Err(e) => return vec![(ADMITTED_FACET, format!("does not open: {e}"))],
+    };
+    let rows = admitted.queries();
+    if let Some(q) = queries
+        && rows != q
+    {
+        return vec![(ADMITTED_FACET, format!("holds {rows} rows for {q} queries"))];
+    }
+    // A truth is held to the admitted rows when it has their row count;
+    // one that does not is V3's to report.
+    let truth = |kind: TruthKind| -> Option<std::sync::Arc<dyn VectorReader<i64>>> {
+        let name = kind.indices_facet();
+        if !present(name) {
+            return None;
+        }
+        view.facet_as::<i64>(name).ok().filter(|r| r.count() == rows && r.dim() > 0 && r.dim() != crate::io::DIM_UNDEFINED)
+    };
+    let (unfiltered, prefiltered, postfiltered) =
+        (truth(TruthKind::Unfiltered), truth(TruthKind::Prefiltered), truth(TruthKind::Postfiltered));
+    let every = options.filtered_rows == FilteredRows::Every;
+    let stride = if every { 1 } else { rows.div_ceil(FILTERED_ROW_SAMPLE).max(1) };
+    let (pre, post) = (TruthKind::Prefiltered.indices_facet(), TruthKind::Postfiltered.indices_facet());
+    let reported = |found: &[(&'static str, String)], facet: &str| found.iter().any(|(f, _)| *f == facet);
+    // A row that fails the row definition is V5's to report; here it
+    // is simply not compared.
+    let live = |reader: &dyn VectorReader<i64>, query: usize| -> Option<Vec<i64>> {
+        let row = reader.get(query).ok()?;
+        let depth = live_depth(&row, base_count).ok()?;
+        Some(row[..depth].to_vec())
+    };
+
+    let label = format!("checking filtered truths against {ADMITTED_FACET}");
+    progress.report(&label, 0, rows as u64);
+    for query in 0..rows {
+        if reported(&found, ADMITTED_FACET) || (reported(&found, pre) && reported(&found, post)) {
+            break;
+        }
+        let pre_live = prefiltered.as_deref().and_then(|r| live(r, query));
+        // The depth: as many neighbors as the width and the predicate allow.
+        if let (Some(reader), Some(row)) = (prefiltered.as_deref(), &pre_live)
+            && !reported(&found, pre)
+        {
+            match admitted.count_at(query) {
+                Ok(count) => {
+                    let expected = reader.dim().min(count);
+                    if row.len() != expected {
+                        found.push((pre, format!(
+                            "row {query} names {} neighbors; its predicate admits {count} rows, so a row {} wide names {expected}",
+                            row.len(), reader.dim()
+                        )));
+                    }
+                }
+                Err(e) => found.push((ADMITTED_FACET, e.to_string())),
+            }
+        }
+        if (query + 1).is_multiple_of(256) {
+            progress.report(&label, (query + 1) as u64, rows as u64);
+        }
+        if query % stride != 0 {
+            continue;
+        }
+        let set = match if every { admitted.get_checked(query, base_count) } else { admitted.get(query) } {
+            Ok(set) => set,
+            Err(e) => {
+                found.push((ADMITTED_FACET, e.to_string()));
+                break;
+            }
+        };
+        if let Some(row) = &pre_live
+            && !reported(&found, pre)
+            && let Some(p) = row.iter().position(|&n| !set.contains(n as u64))
+        {
+            found.push((pre, format!(
+                "row {query} position {p} names base vector {}, which the query's predicate does not admit",
+                row[p]
+            )));
+        }
+        if let (Some(e), Some(g)) = (postfiltered.as_deref(), unfiltered.as_deref())
+            && !reported(&found, post)
+            && let (Some(e_live), Some(g_live)) = (live(e, query), live(g, query))
+        {
+            let expected: Vec<i64> = g_live.iter().copied().filter(|&n| set.contains(n as u64)).take(e.dim()).collect();
+            if e_live != expected {
+                let p = (0..e_live.len().max(expected.len())).find(|&p| e_live.get(p) != expected.get(p)).unwrap_or(0);
+                let show = |v: Option<&i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "padding".to_string());
+                found.push((post, format!(
+                    "row {query} position {p} holds {} where the unfiltered row with what the predicate \
+                     does not admit removed holds {}",
+                    show(e_live.get(p)), show(expected.get(p))
+                )));
+            }
+        }
+    }
+    progress.report(&label, rows as u64, rows as u64);
+    found
 }

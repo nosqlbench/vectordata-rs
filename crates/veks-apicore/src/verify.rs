@@ -40,7 +40,9 @@ pub enum Check {
     V3TruthRows,
     /// A ground truth's rows are not empty.
     V4TruthWidth,
-    /// Every ground-truth index names a base vector.
+    /// Every ground-truth row meets the row definition: its neighbors
+    /// come before its padding, the padding is `-1`, and each neighbor
+    /// names a base vector once.
     V5TruthIndices,
     /// A ground truth's distances have its rows and width.
     V6Distances,
@@ -51,6 +53,12 @@ pub enum Check {
     /// Every cached chunk still hashes to what it was verified or
     /// recorded as when it landed (opt-in: it reads every cached byte).
     V9CachedChunks,
+    /// The filtered ground truths agree with the rows their predicates
+    /// admit: one admitted row per query; a prefiltered row has as
+    /// many neighbors as its width and its predicate allow, each of
+    /// them admitted; a postfiltered row is the unfiltered row with
+    /// what is not admitted removed.
+    V10FilteredCoherence,
 }
 
 impl Check {
@@ -66,6 +74,7 @@ impl Check {
             Check::V7DeclaredCount => "V7",
             Check::V8Normalized => "V8",
             Check::V9CachedChunks => "V9",
+            Check::V10FilteredCoherence => "V10",
         }
     }
 }
@@ -123,7 +132,29 @@ pub struct VerifyOptions {
     /// hash it was verified or recorded as (V9): local corruption of
     /// the cache. Reads every cached byte, so it is asked for.
     pub cached_chunks: bool,
+    /// How much of the admitted rows the filtered ground truths are
+    /// checked against (V10). The default checks every query's depth
+    /// and a spread of queries in full; [`FilteredRows::Every`] reads
+    /// every admitted row, which for a large profile is every byte of
+    /// a facet tens of gigabytes in size.
+    pub filtered_rows: FilteredRows,
 }
+
+/// Which queries V10 checks in full against their admitted rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FilteredRows {
+    /// Every query's depth, and [`FILTERED_ROW_SAMPLE`] queries spread
+    /// across the facet checked for membership. Reads a small part of
+    /// the admitted rows.
+    #[default]
+    Spread,
+    /// Every query checked for membership, and every admitted row read
+    /// whole and held to strictly ascending positions of the base.
+    Every,
+}
+
+/// Queries V10 checks in full under [`FilteredRows::Spread`].
+pub const FILTERED_ROW_SAMPLE: usize = 64;
 
 /// A fact about a facet measured from its bytes, with how it was
 /// measured.

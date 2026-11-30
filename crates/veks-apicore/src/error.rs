@@ -279,6 +279,35 @@ pub enum Error {
         /// Every check that failed, in the order they ran.
         failures: Vec<crate::verify::VerifyFailure>,
     },
+    /// A ground-truth row, or a row of admitted ordinals, does not meet
+    /// its definition: a sentinel inside a row, an index that names no
+    /// base vector, an index named twice, an admitted list out of
+    /// order.
+    ///
+    /// A consumer scoring against such a row would report a number
+    /// that means nothing, so the read fails here, naming the row and
+    /// where in it.
+    #[error("facet '{facet}' row {row} is malformed at position {position}: {defect}")]
+    MalformedRow {
+        /// The facet.
+        facet: String,
+        /// The row: the query's ordinal.
+        row: usize,
+        /// The position in the row.
+        position: usize,
+        /// What is wrong there, in words.
+        defect: String,
+    },
+    /// A profile's facets cannot be read together as declared: a
+    /// filtered ground truth over a base window that does not start at
+    /// zero.
+    #[error("facet '{facet}' cannot be read on this profile: {reason}")]
+    IncoherentFacet {
+        /// The facet asked for.
+        facet: String,
+        /// Why it cannot be read as the profile declares it.
+        reason: String,
+    },
     /// Catch-all for errors that do not fit other variants.
     #[error("{0}")]
     Other(String),

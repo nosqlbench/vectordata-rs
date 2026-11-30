@@ -55,11 +55,38 @@
   RecordCodec>` and `&C` now implement `RecordCodec`, so
   `facet.decode(codec_by_name("cql")?)` works as `facet.decode(Text(..))`
   does. Before, a by-name codec could only be called on bytes by hand.
+- **Ground truth read as what it means.** `vectordata::ground_truth`
+  states the definition of a ground-truth row once — a row's neighbors
+  are its entries before the first negative one, the rest of it is
+  exactly `-1`, each neighbor is a base vector named once — for the
+  unfiltered truth and both filtered truths. `GroundTruth::open(view,
+  kind)` reads a row's live neighbors and live depth, and
+  `coverage(k)` counts full rows, empty rows and the ceiling (the
+  recall a perfect search scores at `k`). `AdmittedRows` reads
+  `metadata_results` in every form it is stored in, as an `OrdinalSet`:
+  one record behind a shared owner, with no lifetime, answering
+  `contains` by binary search. The readers rely on the definition and
+  do not re-check it; verification does.
+- **Verification holds every truth to the row definition and the
+  filtered truths to their predicates.** V5 now applies one definition
+  to all three truths (the unfiltered truth is no longer refused the
+  padding its writer gives a base smaller than the depth). V6 holds
+  distances to `+∞` exactly where their indices are padding. New
+  **V10**: one admitted row per query; a prefiltered row with as many
+  neighbors as its width and predicate allow, each of them admitted; a
+  postfiltered row equal to the unfiltered row with what is not
+  admitted removed; and a base that starts at zero. By default every
+  query's depth is checked and 64 queries in full;
+  `VerifyOptions::filtered_rows = FilteredRows::Every`, or `veks check
+  --exhaustive`, checks every query and reads every admitted row.
 - **A layout declares which fields are never null.**
   `Layout::nullability()` gives never null, nullable or unknown per
   field, from the converter's schema record, which `generate
   metadata-layout` and `generate metadata` now publish in the layout
   slab's `schema` namespace beside the type exemplar.
+- `AnyVvecReader::get_bytes` and `dim_at`: a
+  variable-length record at whatever element type the file holds.
+  `Error::MalformedRow` and `Error::IncoherentFacet`.
 - **Predicate shapes.** `veks_anode::pnode::shape` defines a flat
   conjunction's conditions in canonical order and the stable,
   label-safe key for them, `field.access` joined by `_`
@@ -201,6 +228,15 @@
 
 ### Changed
 
+- **`compute prefiltered-knn` refuses a base window that starts past
+  zero.** Its neighbors are numbered within the window and the rows a
+  predicate admits within the metadata facet, which are one numbering
+  only from zero; past it the prefiltered and postfiltered truths were
+  written against two numberings. The filtered readers and V10 refuse
+  such a profile too. No pipeline-generated profile has one.
+- **V5 failure messages name a row and a *position***, with the defect
+  in the row definition's terms (`row 4127 position 3 holds 1000412,
+  which names no base vector of 1000000`), where they named a column.
 - **Breaking: `PredicateBinder` compiles from a template and binds in
   canonical order.** `PredicateBinder::compile` takes a
   `PredicateTemplate` (was a sample `PNode`), and its conditions, and

@@ -578,6 +578,21 @@ macro_rules! any_readers {
             pub fn into_typed<T: Element>(self) -> Result<Arc<dyn VvecReader<T>>, IoError> {
                 match self { $(Self::$variant(r) => downcast_vvec::<$t, T>(r),)* }
             }
+
+            /// Elements in record `index`.
+            #[inline]
+            pub fn dim_at(&self, index: usize) -> Result<usize, IoError> {
+                match self { $(Self::$variant(r) => r.dim_at(index),)* }
+            }
+
+            /// Record `index`'s elements as raw little-endian bytes,
+            /// each [`element_type`](Self::element_type) wide, without
+            /// the dimension header: the record for a caller that
+            /// handles every element type by its width.
+            #[inline]
+            pub fn get_bytes(&self, index: usize) -> Result<Vec<u8>, IoError> {
+                match self { $(Self::$variant(r) => r.get_bytes(index),)* }
+            }
         }
 
         impl std::fmt::Debug for AnyVvecReader {

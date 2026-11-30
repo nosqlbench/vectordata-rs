@@ -798,7 +798,7 @@ pub trait TestDataView: Send + Sync {
     /// // Index 3 names no vector of a 3-vector base: this truth was not computed against it.
     /// let err = group.profile("stale").unwrap().verify(&mut NoProgress).unwrap_err();
     /// assert!(err.to_string().contains("V5 neighbor_indices"), "{err}");
-    /// assert!(err.to_string().contains("row 1 column 1 holds 3, which names no base vector of 3 base vectors"), "{err}");
+    /// assert!(err.to_string().contains("row 1 position 1 holds 3, which names no base vector of 3"), "{err}");
     /// # Ok(()) }
     /// ```
     fn verify(&self, progress: &mut dyn crate::ProgressSink) -> Result<crate::verify::VerifyReport> {

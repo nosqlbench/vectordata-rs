@@ -65,11 +65,11 @@ fn a_consistent_profile_passes_every_check() {
     }
 }
 
-/// **V5: an index past the base is reported at its row and column** —
+/// **V5: an index past the base is reported at its row and position** —
 /// the one check that shows the truth was not computed against this
 /// base.
 #[test]
-fn an_index_past_the_base_is_reported_at_its_row_and_column() {
+fn an_index_past_the_base_is_reported_at_its_row_and_position() {
     let dir = tempfile::tempdir().unwrap();
     rows(&dir.path().join("gt.ivecs"), 2, &[vec![0, 1], vec![1, 10], vec![2, 3]], i32s);
     let group = dataset(dir.path(), "    neighbor_indices: gt.ivecs\n");
@@ -77,21 +77,60 @@ fn an_index_past_the_base_is_reported_at_its_row_and_column() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].0, Check::V5TruthIndices);
     assert!(
-        found[0].1.contains("row 1 column 1 holds 10, which names no base vector of 10 base vectors; only a filtered truth may hold the -1 sentinel"),
+        found[0].1.contains("row 1 position 1 holds 10, which names no base vector of 10"),
         "{found:?}"
     );
 }
 
-/// **V5 in a filtered truth: `-1` ends a short row**, and is refused in
-/// the plain one.
+/// **V5 holds every truth to one row definition.** `-1` pads the tail
+/// of a short row in the unfiltered truth as in the filtered ones — a
+/// base smaller than the depth asked for has rows that short — and in
+/// none of them may a neighbor follow the padding, the sentinel be
+/// anything but `-1`, or a neighbor be named twice.
 #[test]
-fn the_minus_one_sentinel_is_a_filtered_truths_only() {
+fn every_truth_is_held_to_one_row_definition() {
+    for facet in ["neighbor_indices", "prefiltered_neighbor_indices", "postfiltered_neighbor_indices"] {
+        let dir = tempfile::tempdir().unwrap();
+        rows(&dir.path().join("gt.ivecs"), 3, &[vec![0, 4, -1], vec![1, 2, 3], vec![-1, -1, -1]], i32s);
+        let group = dataset(dir.path(), &format!("    {facet}: gt.ivecs\n"));
+        assert!(failures(&group).is_empty(), "{facet}: a padded tail is well formed: {:?}", failures(&group));
+
+        for (bad, says) in [
+            (vec![0, -1, 4], "row 1 position 2 holds 4 after the sentinel at position 1"),
+            (vec![0, -2, -1], "row 1 position 1 holds -2; the only sentinel is -1"),
+            (vec![3, 5, 3], "row 1 position 2 names base vector 3, which position 0 already names"),
+            (vec![3, 10, -1], "row 1 position 1 holds 10, which names no base vector of 10"),
+        ] {
+            rows(&dir.path().join("gt.ivecs"), 3, &[vec![0, 4, -1], bad, vec![2, 3, 1]], i32s);
+            let found = failures(&dataset(dir.path(), &format!("    {facet}: gt.ivecs\n")));
+            assert_eq!(found.len(), 1, "{facet}: {found:?}");
+            assert_eq!(found[0].0, Check::V5TruthIndices);
+            assert!(found[0].1.contains(says), "{facet}: {found:?}");
+        }
+    }
+}
+
+/// **V6: distances pad where their indices do.** A padded slot's
+/// distance is `+∞`, and a neighbor's is not.
+#[test]
+fn distances_pad_exactly_where_indices_do() {
     let dir = tempfile::tempdir().unwrap();
-    rows(&dir.path().join("gt.ivecs"), 2, &[vec![0, -1], vec![1, 2], vec![2, 3]], i32s);
-    let filtered = dataset(dir.path(), "    prefiltered_neighbor_indices: gt.ivecs\n");
-    assert!(failures(&filtered).is_empty());
-    let plain = dataset(dir.path(), "    neighbor_indices: gt.ivecs\n");
-    assert!(failures(&plain)[0].1.contains("holds -1"), "{:?}", failures(&plain));
+    let inf = f32::INFINITY;
+    rows(&dir.path().join("gt.ivecs"), 3, &[vec![0, 4, -1], vec![1, 2, 3], vec![-1, -1, -1]], i32s);
+    let truth = "    prefiltered_neighbor_indices: gt.ivecs\n    prefiltered_neighbor_distances: d.fvecs\n";
+
+    rows(&dir.path().join("d.fvecs"), 3, &[vec![0.5, 0.9, inf], vec![0.1, 0.2, 0.3], vec![inf, inf, inf]], f32s);
+    assert!(failures(&dataset(dir.path(), truth)).is_empty());
+
+    rows(&dir.path().join("d.fvecs"), 3, &[vec![0.5, 0.9, 1.5], vec![0.1, 0.2, 0.3], vec![inf, inf, inf]], f32s);
+    let found = failures(&dataset(dir.path(), truth));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, Check::V6Distances);
+    assert!(found[0].1.contains("prefiltered_neighbor_distances") && found[0].1.contains("row 0 position 2 holds 1.5 where the indices hold padding"), "{found:?}");
+
+    rows(&dir.path().join("d.fvecs"), 3, &[vec![0.5, 0.9, inf], vec![0.1, inf, 0.3], vec![inf, inf, inf]], f32s);
+    let found = failures(&dataset(dir.path(), truth));
+    assert!(found[0].1.contains("row 1 position 1 holds +infinity where the indices name a neighbor"), "{found:?}");
 }
 
 /// **V3 and V6: rows that do not match**, equal and not merely enough.
@@ -181,4 +220,178 @@ fn a_selection_verifies_each_selected_profile() {
         Err(Error::Verification { failures }) => assert_eq!(failures[0].facet, "default:neighbor_indices"),
         other => panic!("{other:?}"),
     }
+}
+
+// ── V10: the filtered truths against the admitted rows ─────────────
+
+/// A consistent predicated profile: 3 queries over 10 base vectors,
+/// depth 3. Query 0's predicate admits five rows, query 1's two, query
+/// 2's none.
+const G: [[i32; 3]; 3] = [[7, 1, 4], [2, 6, 9], [0, 3, 5]];
+const R: [&[i32]; 3] = [&[1, 3, 4, 7, 8], &[6, 9], &[]];
+const F: [[i32; 3]; 3] = [[7, 1, 4], [6, 9, -1], [-1, -1, -1]];
+const E: [[i32; 3]; 3] = [[7, 1, 4], [6, 9, -1], [-1, -1, -1]];
+
+const FILTERED: &str = "    neighbor_indices: g.ivecs\n    prefiltered_neighbor_indices: f.ivecs\n    \
+    postfiltered_neighbor_indices: e.ivecs\n    metadata_results: r.ivvecs\n";
+
+fn write_filtered(dir: &Path, g: &[[i32; 3]], r: &[&[i32]], f: &[[i32; 3]], e: &[[i32; 3]]) {
+    let fixed = |m: &[[i32; 3]]| m.iter().map(|row| row.to_vec()).collect::<Vec<_>>();
+    rows(&dir.join("g.ivecs"), 3, &fixed(g), i32s);
+    rows(&dir.join("f.ivecs"), 3, &fixed(f), i32s);
+    rows(&dir.join("e.ivecs"), 3, &fixed(e), i32s);
+    rows(&dir.join("r.ivvecs"), -1, &r.iter().map(|row| row.to_vec()).collect::<Vec<_>>(), i32s);
+}
+
+fn v10(found: &[(Check, String)]) -> Vec<&str> {
+    found.iter().filter(|(c, _)| *c == Check::V10FilteredCoherence).map(|(_, m)| m.as_str()).collect()
+}
+
+/// **V10: a consistent predicated profile passes**, and the check ran.
+#[test]
+fn consistent_filtered_truths_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    write_filtered(dir.path(), &G, &R, &F, &E);
+    let group = dataset(dir.path(), FILTERED);
+    let report = group.profile("default").unwrap().verify(&mut NoProgress).unwrap();
+    assert!(report.checked.contains(&Check::V10FilteredCoherence), "{:?}", report.checked);
+}
+
+/// **V10: each way a filtered truth can disagree with its predicate
+/// is named**, with the facet, the row and the position.
+#[test]
+fn each_filtered_inconsistency_is_named() {
+    type Rows = [[i32; 3]; 3];
+    let cases: [(&str, Rows, [&[i32]; 3], Rows, Rows, &str); 6] = [
+        // A prefiltered row shorter than its predicate allows.
+        ("f short", G, R, [[7, 1, -1], F[1], F[2]], E, "prefiltered_neighbor_indices"),
+        // A prefiltered row longer than its predicate allows.
+        ("f long", G, R, [F[0], [6, 9, 2], F[2]], E, "prefiltered_neighbor_indices"),
+        // A prefiltered neighbor the predicate does not admit.
+        ("f outside", G, R, [[7, 1, 5], F[1], F[2]], E, "prefiltered_neighbor_indices"),
+        // A postfiltered row that kept a neighbor it should have dropped.
+        ("e kept", G, R, F, [E[0], [6, 9, 2], E[2]], "postfiltered_neighbor_indices"),
+        // A postfiltered row out of the unfiltered row's order.
+        ("e order", G, R, F, [[1, 7, 4], E[1], E[2]], "postfiltered_neighbor_indices"),
+        // A postfiltered row that dropped a neighbor it should have kept.
+        ("e dropped", G, R, F, [[7, 1, -1], E[1], E[2]], "postfiltered_neighbor_indices"),
+    ];
+    for (name, g, r, f, e, facet) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        write_filtered(dir.path(), &g, &r, &f, &e);
+        let found = failures(&dataset(dir.path(), FILTERED));
+        let hits = v10(&found);
+        assert_eq!(hits.len(), 1, "{name}: {found:?}");
+        assert!(hits[0].contains(facet), "{name}: {hits:?}");
+    }
+
+    let message = |f: [[i32; 3]; 3], e: [[i32; 3]; 3]| {
+        let dir = tempfile::tempdir().unwrap();
+        write_filtered(dir.path(), &G, &R, &f, &e);
+        v10(&failures(&dataset(dir.path(), FILTERED))).join(" | ")
+    };
+    let m = message([[7, 1, -1], F[1], F[2]], E);
+    assert!(m.contains("row 0 names 2 neighbors; its predicate admits 5 rows, so a row 3 wide names 3"), "{m}");
+    let m = message([[7, 1, 5], F[1], F[2]], E);
+    assert!(m.contains("row 0 position 2 names base vector 5, which the query's predicate does not admit"), "{m}");
+    let m = message(F, [[7, 1, -1], E[1], E[2]]);
+    assert!(m.contains("row 0 position 2 holds padding where the unfiltered row with what the predicate does not admit removed holds 4"), "{m}");
+}
+
+/// **V10: one admitted row per query.**
+#[test]
+fn the_admitted_rows_must_be_one_per_query() {
+    let dir = tempfile::tempdir().unwrap();
+    write_filtered(dir.path(), &G, &R[..2], &F, &E);
+    let found = failures(&dataset(dir.path(), FILTERED));
+    let hits = v10(&found);
+    assert!(hits.iter().any(|m| m.contains("metadata_results") && m.contains("holds 2 rows for 3 queries")), "{found:?}");
+}
+
+/// **V10: a filtered facet over a base that does not start at zero is
+/// a failure of the profile**, since its truths and its admitted rows
+/// are numbered consistently only from zero. The unfiltered truth is
+/// still checked.
+#[test]
+fn a_filtered_facet_over_a_base_window_past_zero_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    write_filtered(dir.path(), &[[1, 0, 2]; 3], &[&[1], &[1], &[1]], &[[1, -1, -1]; 3], &[[1, -1, -1]; 3]);
+    let base: Vec<Vec<f32>> = (0..10).map(|i| vec![i as f32; 4]).collect();
+    rows(&dir.path().join("base.fvecs"), 4, &base, f32s);
+    rows(&dir.path().join("query.fvecs"), 4, &base[..3], f32s);
+    std::fs::write(
+        dir.path().join("dataset.yaml"),
+        format!("name: v\nprofiles:\n  default:\n    base_vectors: 'base.fvecs[4..8)'\n    query_vectors: query.fvecs\n{FILTERED}"),
+    )
+    .unwrap();
+    let found = failures(&TestDataGroup::load(dir.path().to_str().unwrap()).unwrap());
+    let hits = v10(&found);
+    assert_eq!(hits.len(), 3, "each filtered facet: {found:?}");
+    assert!(hits.iter().all(|m| m.contains("base vectors start at 4 of their file")), "{hits:?}");
+}
+
+/// **V10 by default checks a spread of queries for membership and
+/// every query for depth; asked, it checks every query and reads every
+/// admitted row.** A neighbor that is not admitted, in a row the spread
+/// does not land on, and an admitted row out of order, are what the
+/// exhaustive check exists for.
+#[test]
+fn the_exhaustive_check_reads_what_the_spread_does_not() {
+    use vectordata::verify::{FILTERED_ROW_SAMPLE, FilteredRows};
+    let queries = FILTERED_ROW_SAMPLE * 4;
+    let dir = tempfile::tempdir().unwrap();
+    let base: Vec<Vec<f32>> = (0..10).map(|i| vec![i as f32; 4]).collect();
+    rows(&dir.path().join("base.fvecs"), 4, &base, f32s);
+    rows(&dir.path().join("query.fvecs"), 4, &vec![vec![0.0f32; 4]; queries], f32s);
+    let yaml = "name: v\nprofiles:\n  default:\n    base_vectors: base.fvecs\n    query_vectors: query.fvecs\n    \
+                prefiltered_neighbor_indices: f.ivecs\n    metadata_results: r.ivvecs\n";
+    std::fs::write(dir.path().join("dataset.yaml"), yaml).unwrap();
+    let check = |f: &[Vec<i32>], r: &[Vec<i32>], rows_checked: FilteredRows| -> Vec<String> {
+        rows(&dir.path().join("f.ivecs"), 2, f, i32s);
+        rows(&dir.path().join("r.ivvecs"), -1, r, i32s);
+        let group = TestDataGroup::load(dir.path().to_str().unwrap()).unwrap();
+        let options = VerifyOptions { filtered_rows: rows_checked, ..Default::default() };
+        group.profile("default").unwrap().verify_report(&options, &mut NoProgress)
+            .failures.into_iter().filter(|f| f.check == Check::V10FilteredCoherence).map(|f| f.to_string()).collect()
+    };
+    let good_f = vec![vec![2, 5]; queries];
+    let good_r = vec![vec![2, 5, 8]; queries];
+    assert!(check(&good_f, &good_r, FilteredRows::Spread).is_empty());
+    assert!(check(&good_f, &good_r, FilteredRows::Every).is_empty());
+
+    // Row 1 is not one the spread lands on (it takes every fourth).
+    let mut f = good_f.clone();
+    f[1] = vec![2, 6];
+    assert!(check(&f, &good_r, FilteredRows::Spread).is_empty(), "the spread does not read row 1");
+    let found = check(&f, &good_r, FilteredRows::Every);
+    assert!(found.iter().any(|m| m.contains("row 1 position 1 names base vector 6")), "{found:?}");
+    // A row the spread does land on is caught either way.
+    let mut f = good_f.clone();
+    f[4] = vec![2, 6];
+    assert!(check(&f, &good_r, FilteredRows::Spread).iter().any(|m| m.contains("row 4 position 1")));
+
+    // The depth is checked for every query, whichever is asked.
+    let mut f = good_f.clone();
+    f[1] = vec![2, -1];
+    let found = check(&f, &good_r, FilteredRows::Spread);
+    assert!(found.iter().any(|m| m.contains("row 1 names 1 neighbors")), "{found:?}");
+
+    // An admitted row out of order is read only by the exhaustive check.
+    let mut r = good_r.clone();
+    r[1] = vec![5, 2, 8];
+    let found = check(&good_f, &r, FilteredRows::Every);
+    assert!(found.iter().any(|m| m.contains("metadata_results") && m.contains("row 1") && m.contains("strictly ascending")), "{found:?}");
+}
+
+/// **V10 reports progress** over the queries it reads.
+#[test]
+fn the_filtered_check_reports_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    write_filtered(dir.path(), &G, &R, &F, &E);
+    let group = dataset(dir.path(), FILTERED);
+    let mut heard: Vec<(String, u64, u64)> = Vec::new();
+    let mut sink = |label: &str, done: u64, total: u64| heard.push((label.to_string(), done, total));
+    group.profile("default").unwrap().verify(&mut sink).unwrap();
+    let ours: Vec<&(String, u64, u64)> = heard.iter().filter(|h| h.0.contains("checking filtered truths against metadata_results")).collect();
+    assert_eq!((ours.first().map(|h| h.1), ours.last().map(|h| (h.1, h.2))), (Some(0), Some((3, 3))), "{heard:?}");
 }

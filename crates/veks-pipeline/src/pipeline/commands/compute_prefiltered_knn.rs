@@ -428,7 +428,7 @@ fn write_distances(path: &Path, results: &[Vec<Neighbor>], k: usize, metric: Met
 /// `knn_segment::Metric` that knows the sign convention, then convert.
 /// `L1` passes through (positive in both spaces).
 #[inline]
-fn publication_distance(d_kernel: f32, metric: Metric) -> f32 {
+pub(super) fn publication_distance(d_kernel: f32, metric: Metric) -> f32 {
     match metric {
         Metric::L1 => d_kernel,
         Metric::L2 => super::knn_segment::kernel_to_published(d_kernel, super::knn_segment::Metric::L2),
@@ -1117,6 +1117,25 @@ use the E facet produced by `compute postfiltered-knn`.
         };
         let base_path = base_source.path.clone();
         let base_window = base_source.window;
+        // The results index numbers rows of the metadata facet from its
+        // first record, and this command numbers its neighbors from the
+        // first vector of the base window. The two are one numbering
+        // only when the window starts at zero; past it, the truth
+        // written here and the post-filter truth derived beside it
+        // would each name rows the other does not mean.
+        if let Some((window_start, _)) = base_window
+            && window_start > 0
+        {
+            return error_result(
+                format!(
+                    "the base window starts at {window_start}; a filtered ground truth is defined for a base \
+                     that starts at 0, where its neighbors and the rows its predicates admit share one \
+                     numbering. Give the base as a prefix (`[0..N)`) of a file that holds the profile's \
+                     vectors from its first record"
+                ),
+                start,
+            );
+        }
         let query_path = resolve_path(query_str, &ctx.workspace);
         let keys_path = resolve_path(keys_str, &ctx.workspace);
         let indices_path = resolve_path(indices_str, &ctx.workspace);

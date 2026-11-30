@@ -831,19 +831,73 @@ facets belong together before a vector of it is used, and
 | V2 | the queries have the base's dimension |
 | V3 | a ground truth has one row per query (equal, not at least) |
 | V4 | a ground truth's rows are not empty |
-| V5 | every index names a base vector (`0..base count`); a filtered truth may hold `-1` in a short row |
-| V6 | the distances have the ground truth's rows and width |
+| V5 | every ground-truth row meets the row definition (below): its neighbors before its padding, the padding `-1`, each neighbor a base vector (`0..base count`) named once |
+| V6 | the distances have the ground truth's rows and width, and are `+∞` exactly where its row is padding |
 | V7 | a declared `base_count` is the base's record count |
+| V10 | the filtered truths agree with the rows their predicates admit, and the profile's base starts at zero |
 
 A failure is `Error::Verification { failures }`, each naming its check,
 facet, file and what it found (`V5 neighbor_indices gt.ivecs row 4127
-column 3 holds 1000412, which names no base vector of 1000000 base
-vectors`). `verify_report(&options, &mut progress)` returns every
-failure without erring; `VerifyOptions { skip_absent: true }` skips
-facets whose files are not written yet. V5 reads every index, at any
-integer type, and reports `scanning <facet>` progress; the others read
-headers only. Opening a view never verifies it. `veks check` reports
-these failures as EA-33.
+position 3 holds 1000412, which names no base vector of 1000000`).
+`verify_report(&options, &mut progress)` returns every failure without
+erring; `VerifyOptions { skip_absent: true }` skips facets whose files
+are not written yet. V5 reads every index, at any integer type, and
+reports `scanning <facet>` progress. Opening a view never verifies it.
+`veks check` reports these failures as EA-33.
+
+V10 holds a filtered truth to its predicate: one admitted row per
+query; a prefiltered row with exactly as many neighbors as its width
+and its predicate allow, each of them admitted; a postfiltered row
+equal to the unfiltered row with what is not admitted removed. It runs
+when `metadata_results` is here, so verifying never fetches it. The
+admitted rows of a large profile are tens of gigabytes, so by default
+every query's depth is checked (which reads no admitted row) and 64
+queries spread across the facet are checked for membership;
+`VerifyOptions { filtered_rows: FilteredRows::Every, .. }` — `veks
+check --exhaustive` — checks every query and reads every admitted row,
+holding each to strictly ascending positions of the base.
+
+### What a ground-truth row means
+
+A ground-truth facet is fixed-width rows, one per query. A row names
+fewer neighbors than it is wide when fewer exist, and the rest of it
+is padding. The definition, for all three truths:
+
+> A row's **live neighbors** are its entries before the first negative
+> entry, in rank order. Every entry from there to the end of the row is
+> exactly `-1`. Each live neighbor is a position in the profile's base
+> vectors — at least zero and less than the base count — and none
+> appears twice.
+
+That a dataset's rows meet it is established once, by verification.
+The readers a measurement runs through rely on it and do not check it
+again:
+
+```rust
+use vectordata::ground_truth::{AdmittedRows, GroundTruth, TruthKind};
+
+let truth = GroundTruth::open(&*view, TruthKind::Prefiltered)?;
+let neighbors: Vec<u64> = truth.neighbors(query)?;   // the padding is not a neighbor
+let depth = truth.depth(query)?;                     // how many rows a correct search returns
+let at_k = truth.coverage(k, &mut progress)?;        // full rows, empty rows, ceiling
+
+let admitted = AdmittedRows::open(&*view)?.get(query)?;   // an OrdinalSet: no lifetime
+assert!(neighbors.iter().all(|n| admitted.contains(*n)));
+```
+
+- `depth` for the prefiltered truth is the lesser of the width and the
+  number of rows the predicate admits.
+- `coverage(k)` counts rows with at least `k` neighbors (`full`), rows
+  with none (`empty`), and the **ceiling**: the recall a perfect search
+  scores when every row is scored out of `k`.
+- An `OrdinalSet` is one record of `metadata_results` behind a shared
+  owner — `Clone + Send + Sync + 'static` — with `contains`, `len`,
+  `is_empty`, `get` and `iter`. Making one does not read the record;
+  `contains` is a binary search that relies on the record's order.
+- Every position counts from the first base vector of the profile. A
+  filtered facet on a profile whose base window does not start at zero
+  is refused on open (`Error::IncoherentFacet`): its truths and its
+  admitted rows share one numbering only from zero.
 
 ### Whether a base is normalized
 
@@ -929,11 +983,13 @@ any of the vector and scalar rows; the method column is the
 | E (indices) | `postfiltered_neighbor_indices` | `postfiltered_neighbor_indices_as::<T>()` | `VectorReader<i32>` | `.ivecs` |
 | E (distances) | `postfiltered_neighbor_distances` | `postfiltered_neighbor_distances_as::<T>()` | `VectorReader<f32>` | `.fvecs` |
 
-The index facets (G, F, E) hold base ordinals; a filtered row shorter
-than K is padded with `-1` (F when fewer than K base vectors pass the
-predicate, E whenever the intersection is short), and G never is.
-`veks check` holds every truth's rows to its queries, its distances'
-rows to its indices, and every index to the base count.
+The index facets (G, F, E) hold base ordinals; a row naming fewer than
+K neighbors is padded at its end with `-1` (F when fewer than K base
+vectors pass the predicate, E whenever the intersection is short, G
+when the base holds fewer than K vectors). §2.7 "What a ground-truth
+row means" states the definition, and `veks check` holds every row of
+every truth to it, its distances' rows to its indices, and the filtered
+truths to the rows their predicates admit.
 
 ---
 
