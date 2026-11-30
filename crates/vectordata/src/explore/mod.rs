@@ -14,6 +14,7 @@
 
 mod dataset_picker;
 pub(crate) mod palette;
+pub(crate) mod pca;
 pub mod shared;
 mod unified;
 
@@ -155,6 +156,63 @@ pub(crate) fn resolve_palette_curve(
     (p, c)
 }
 
+/// Resolve how principal components are computed: CLI flag >
+/// settings.yaml key > project standard, for the method (`--pc-method`,
+/// `pc_method:`) and for the e-means cluster count (`--pc-clusters`,
+/// `pc_clusters:`). As with the theme, a value that names nothing warns
+/// and falls through, so a typo'd setting degrades to the standard.
+pub(crate) fn resolve_pc_plan(flag_method: Option<&str>, flag_clusters: Option<usize>, seed: u64) -> pca::PcPlan {
+    let (plan, warnings) = pc_plan_from(
+        flag_method,
+        flag_clusters,
+        crate::settings::setting_value("pc_method").as_deref(),
+        crate::settings::setting_value("pc_clusters").as_deref(),
+        seed,
+    );
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    plan
+}
+
+/// [`resolve_pc_plan`] over the settings values it would read: the
+/// plan, and a warning for each value that named nothing.
+fn pc_plan_from(
+    flag_method: Option<&str>,
+    flag_clusters: Option<usize>,
+    setting_method: Option<&str>,
+    setting_clusters: Option<&str>,
+    seed: u64,
+) -> (pca::PcPlan, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut method = |value: Option<&str>, origin: &str| {
+        let value = value?;
+        let parsed = pca::PcMethod::parse(value);
+        if parsed.is_none() {
+            let valid: Vec<&str> = pca::ALL_PC_METHODS.iter().map(|m| m.name()).collect();
+            warnings.push(format!("unknown PC method '{value}' ({origin}); valid: {}. Using standard.", valid.join(", ")));
+        }
+        parsed
+    };
+    let method = method(flag_method, "--pc-method").or_else(|| method(setting_method, "settings.yaml")).unwrap_or_default();
+    let mut clusters = |value: Option<usize>, shown: Option<&str>, origin: &str| {
+        let shown = shown?;
+        let accepted = value.filter(|&k| k >= pca::MIN_PC_CLUSTERS);
+        if accepted.is_none() {
+            warnings.push(format!(
+                "PC cluster count '{shown}' ({origin}) is not a whole number of at least {}. Using standard.",
+                pca::MIN_PC_CLUSTERS
+            ));
+        }
+        accepted
+    };
+    let flag_shown = flag_clusters.map(|k| k.to_string());
+    let clusters = clusters(flag_clusters, flag_shown.as_deref(), "--pc-clusters")
+        .or_else(|| clusters(setting_clusters.and_then(|s| s.trim().parse().ok()), setting_clusters, "settings.yaml"))
+        .unwrap_or(pca::DEFAULT_PC_CLUSTERS);
+    (pca::PcPlan { method, clusters, seed }, warnings)
+}
+
 /// Unified vector space explorer — norms, distances, eigenvalues, PCA
 /// in one TUI. Run without any source flag to pop the catalog picker.
 #[derive(veks_completion_derive::VeksCli)]
@@ -193,6 +251,20 @@ pub struct ExploreArgs {
     /// the `curve:` settings key; standard: square).
     #[arg(long)]
     pub curve: Option<String>,
+    /// How principal components are computed [power, emeans] (overrides
+    /// the `pc_method:` settings key; standard: power). `power` is
+    /// power iteration on the sample. `emeans` clusters the sample with
+    /// e-means and takes the components of the weighted centroids: the
+    /// between-cluster components, with the clustering's cost reported
+    /// on the status line. `e` cycles the method in the explorer.
+    #[arg(long)]
+    pub pc_method: Option<String>,
+    /// Clusters `--pc-method emeans` trains (overrides the
+    /// `pc_clusters:` settings key; standard: 256), capped at one per 8
+    /// sampled vectors. At most one fewer component than clusters comes
+    /// out.
+    #[arg(long)]
+    pub pc_clusters: Option<usize>,
 }
 
 /// Resolve the data source from mutually exclusive --dataset / --source options.
@@ -286,6 +358,8 @@ pub fn run_with_sources_as(invoked: &str, args: ExploreArgs, mut sources: crate:
         sample_mode,
         palette: palette_flag,
         curve: curve_flag,
+        pc_method: pc_method_flag,
+        pc_clusters: pc_clusters_flag,
     } = args;
     // Resolve the theme once for the whole session — the picker's
     // chrome and the explorer's data colors derive from the same
@@ -293,6 +367,7 @@ pub fn run_with_sources_as(invoked: &str, args: ExploreArgs, mut sources: crate:
     let (resolved_palette, resolved_curve) =
         resolve_palette_curve(palette_flag.as_deref(), curve_flag.as_deref());
     set_theme(resolved_palette, resolved_curve);
+    let pc_plan = resolve_pc_plan(pc_method_flag.as_deref(), pc_clusters_flag, seed);
 
     // Non-interactive path: explicit source or dataset → straight to
     // the explorer, no picker, no menu.
@@ -319,6 +394,7 @@ pub fn run_with_sources_as(invoked: &str, args: ExploreArgs, mut sources: crate:
             sample_mode,
             resolved_palette,
             resolved_curve,
+            pc_plan,
         ) {
             unified::ExploreExit::Quit | unified::ExploreExit::Back => 0,
         };
@@ -361,6 +437,7 @@ pub fn run_with_sources_as(invoked: &str, args: ExploreArgs, mut sources: crate:
                         sample_mode,
                         resolved_palette,
                         resolved_curve,
+                        pc_plan,
                     ) {
                         unified::ExploreExit::Quit => ActionFlow::Exit,
                         unified::ExploreExit::Back => ActionFlow::Stay,
@@ -616,6 +693,39 @@ fn run_ping(specifier: &str, catalog: &crate::catalog::Catalog, pause: bool) {
 #[cfg(test)]
 mod tests {
     use super::locate_lines;
+    use super::pca::{DEFAULT_PC_CLUSTERS, PcMethod, PcPlan};
+
+    /// **The PC plan resolves flag over setting over standard**, for
+    /// the method and the cluster count independently, and carries the
+    /// session's seed.
+    #[test]
+    fn the_pc_plan_is_flag_then_setting_then_standard() {
+        let plan = |fm, fc, sm, sc| super::pc_plan_from(fm, fc, sm, sc, 7);
+        let standard = PcPlan { method: PcMethod::Power, clusters: DEFAULT_PC_CLUSTERS, seed: 7 };
+        assert_eq!(plan(None, None, None, None), (standard, vec![]));
+        assert_eq!(plan(None, None, Some("emeans"), Some("64")).0, PcPlan { method: PcMethod::Emeans, clusters: 64, seed: 7 });
+        assert_eq!(
+            plan(Some("power"), Some(32), Some("emeans"), Some("64")).0,
+            PcPlan { method: PcMethod::Power, clusters: 32, seed: 7 },
+            "a flag outranks the setting"
+        );
+        assert_eq!(plan(Some("E-Means"), None, None, Some(" 128 ")).0, PcPlan { method: PcMethod::Emeans, clusters: 128, seed: 7 });
+    }
+
+    /// **A value that names nothing warns and falls through**: a bad
+    /// flag to the setting, a bad setting to the standard.
+    #[test]
+    fn a_pc_value_that_names_nothing_warns_and_falls_through() {
+        let (plan, warnings) = super::pc_plan_from(Some("svd"), Some(1), Some("emeans"), Some("64"), 1);
+        assert_eq!((plan.method, plan.clusters), (PcMethod::Emeans, 64));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("unknown PC method 'svd' (--pc-method); valid: power, emeans"), "{}", warnings[0]);
+        assert!(warnings[1].contains("'1' (--pc-clusters) is not a whole number of at least 2"), "{}", warnings[1]);
+
+        let (plan, warnings) = super::pc_plan_from(None, None, Some("lanczos"), Some("many"), 1);
+        assert_eq!((plan.method, plan.clusters), (PcMethod::Power, DEFAULT_PC_CLUSTERS));
+        assert!(warnings[0].contains("'lanczos' (settings.yaml)") && warnings[1].contains("'many' (settings.yaml)"), "{warnings:?}");
+    }
 
     /// **A purge finds its dataset as every surface does**,
     /// case-insensitively. The explorer compared names exactly, so a

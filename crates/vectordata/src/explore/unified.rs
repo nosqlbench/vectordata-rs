@@ -10,7 +10,7 @@
 //! The background pipeline shares a single vector buffer:
 //! 1. Read vectors → compute norms (free during read)
 //! 2. Compute pairwise distances (from buffered vectors)
-//! 3. Compute eigenvalues + eigenvectors (power iteration on centered buffer)
+//! 3. Compute eigenvalues + eigenvectors (by the session's method; see `pca`)
 //! 4. Project onto top PCs
 
 use std::sync::atomic::Ordering;
@@ -33,25 +33,16 @@ use ratatui::{
 };
 use std::sync::LazyLock;
 
-/// The native f32 inner product, resolved once for the process.
-static DOT_F32: LazyLock<veks_simd::DistFnF32> =
-    LazyLock::new(|| veks_simd::Kernels::detected().dot_f32());
-
 /// The native squared-L2 kernel, resolved once for the process.
 static L2SQ_F32: LazyLock<veks_simd::DistFnF32> =
     LazyLock::new(|| veks_simd::Kernels::detected().distance_f32(veks_simd::Metric::L2));
 
-/// `a · b` on the native SIMD kernel, widened to f64 for the analytics.
-#[inline]
-fn dot64(a: &[f32], b: &[f32]) -> f64 {
-    DOT_F32(a, b) as f64
-}
-
 use super::shared::{
     SortedMirror,
     UnifiedReader, SampleMode, sample_indices, clump_size_for,
-    spawn_chunk_prefetch, install_abort_handler, normalize,
+    spawn_chunk_prefetch, install_abort_handler, dot64,
 };
+use super::pca::{self, PcEvent, PcPlan};
 use crate::CacheStats;
 
 // ---------------------------------------------------------------------------
@@ -148,12 +139,18 @@ const VIEW_INFO_RAW: &[&str] = &[
         "  Plateau at bottom: noise floor.\n\n",
         "  Power-law decay (straight line on log plot): Common in natural data.\n",
         "  The slope indicates the effective dimensionality.\n\n",
-        "Computation:\n",
-        "  Eigenvalues computed via power iteration on the centered data matrix.\n",
-        "  For each component k: iterate v ← (X^T X / n) v with deflation\n",
-        "  against previously found eigenvectors. 15 iterations for the first 3\n",
-        "  components, 5 for the rest. Eigenvalue = E[dot(Xv, Xv)] = v^T Sigma v.\n",
-        "  Uses native SIMD dot products and rayon parallelism.",
+        "Computation (press e to cycle the method; --pc-method, pc_method setting):\n",
+        "  power:  power iteration on the centered sample. For each component k:\n",
+        "    iterate v ← (X^T X / n) v with deflation against the eigenvectors\n",
+        "    before it. 15 iterations for the first 3 components, 5 for the rest.\n",
+        "    Eigenvalue = E[dot(Xv, Xv)] = v^T Sigma v.\n",
+        "  emeans: the sample is clustered with e-means (--pc-clusters centroids,\n",
+        "    2 epochs), then the same iteration runs on the centroids, each\n",
+        "    weighted by the vectors it stands for. These are BETWEEN-CLUSTER\n",
+        "    components: variance inside a cluster is left out, so eigenvalues\n",
+        "    are at most the sample's and there are at most clusters-1 of them.\n",
+        "    The status line reports the clustering's time, MSE and splits.\n",
+        "  Both use native SIMD dot products and rayon parallelism.",
     ),
     // 5: PCA Loadings heatmap
     concat!(
@@ -278,13 +275,6 @@ struct DistBatch {
     distances: Vec<f32>,
 }
 
-/// Phase 3: eigenvalue result.
-struct EigenMsg {
-    eigenvalue: f64,
-    eigenvector: Vec<f64>,
-    elapsed_ms: f64,
-}
-
 /// Phase 4: projected points.
 struct ProjectionMsg {
     points: Vec<[f64; PROJECTED_PCS]>,
@@ -345,6 +335,7 @@ pub(super) enum ExploreExit {
 pub(super) fn run_interactive_explore(
     invoked: &str, source: &str, catalog: &crate::catalog::Catalog, sample_size: usize, seed: u64, sample_mode: SampleMode,
     start_palette: super::palette::Palette, start_curve: super::palette::Curve,
+    start_pc: PcPlan,
 ) -> ExploreExit {
     eprintln!("Opening {}...", source);
     let reader = UnifiedReader::open(source, catalog);
@@ -430,7 +421,16 @@ pub(super) fn run_interactive_explore(
     let mut total_pairs;
     let mut eigenvalues: Vec<f64> = Vec::new();
     let mut eigenvectors: Vec<Vec<f64>> = Vec::new();
-    let mut eigen_rx: Option<mpsc::Receiver<EigenMsg>>;
+    let mut eigen_rx: Option<mpsc::Receiver<PcEvent>>;
+    // How principal components are computed; `e` cycles it and
+    // recomputes. Starts from the session's resolved plan (flags /
+    // settings; standard: power iteration).
+    let mut pc_plan = start_pc;
+    // The last stage the PC computation reported, and how long the
+    // computation took once it finished.
+    let mut pc_stage: Option<String>;
+    let mut pc_started = Instant::now();
+    let mut pc_elapsed: Option<f64>;
     let mut phase3_done;
     let eigen_target = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(10usize.min(dim)));
     let mut avg_eigen_ms;
@@ -551,6 +551,8 @@ pub(super) fn run_interactive_explore(
     phase3_done = false;
     eigen_target.store(10usize.min(dim), std::sync::atomic::Ordering::Relaxed);
     avg_eigen_ms = 0.0;
+    pc_stage = None;
+    pc_elapsed = None;
     proj_rx = None;
     phase4_done = false;
     final_elapsed = None;
@@ -627,69 +629,18 @@ pub(super) fn run_interactive_explore(
                                 if !batch.is_empty() { let _ = dtx.send(DistBatch { distances: batch }); }
                             });
 
-                            // Phase 3: eigenvalues (center + power iteration)
-                            let mut centered_buf = vector_buf.clone();
-                            let actual_n = vectors_loaded;
-                            let dim_c = dim;
-                            // Compute mean and center
-                            let mut mean_f32 = vec![0.0f32; dim_c];
-                            for vi in 0..actual_n {
-                                let off = vi * dim_c;
-                                for d in 0..dim_c { mean_f32[d] += centered_buf[off + d]; }
-                            }
-                            for d in 0..dim_c { mean_f32[d] /= actual_n as f32; }
-                            for vi in 0..actual_n {
-                                let off = vi * dim_c;
-                                for d in 0..dim_c { centered_buf[off + d] -= mean_f32[d]; }
-                            }
-
-                            let (etx, erx) = mpsc::channel::<EigenMsg>();
+                            // Phase 3: principal components, by the
+                            // session's method, off the UI thread.
+                            let (etx, erx) = mpsc::channel::<PcEvent>();
                             eigen_rx = Some(erx);
                             let eigen_target_clone = eigen_target.clone();
+                            let plan = pc_plan;
+                            let dim_c = dim;
+                            pc_started = Instant::now();
                             std::thread::spawn(move || {
-                                let mut evecs: Vec<Vec<f64>> = Vec::new();
-                                let mut ki = 0usize;
-                                loop {
-                                    let target = eigen_target_clone.load(std::sync::atomic::Ordering::Relaxed);
-                                    if ki >= target || ki >= dim_c { break; }
-                                    let iters = if ki < 3 { 15 } else { 5 };
-                                    let mut v: Vec<f64> = (0..dim_c).map(|d| ((d * 7 + ki * 31 + 13) % 97) as f64 - 48.0).collect();
-                                    normalize(&mut v);
-                                    let t0 = Instant::now();
-                                    for _ in 0..iters {
-                                        let v_f32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
-                                        let mut new_v = vec![0.0f64; dim_c];
-                                        for vi in 0..actual_n {
-                                            let off = vi * dim_c;
-                                            let c = &centered_buf[off..off + dim_c];
-                                            let dot = dot64(c, &v_f32);
-                                            for d in 0..dim_c { new_v[d] += c[d] as f64 * dot; }
-                                        }
-                                        for d in 0..dim_c { new_v[d] /= actual_n as f64; }
-                                        for prev in &evecs {
-                                            let proj: f64 = new_v.iter().zip(prev.iter()).map(|(a, b)| a * b).sum();
-                                            for d in 0..dim_c { new_v[d] -= proj * prev[d]; }
-                                        }
-                                        normalize(&mut new_v);
-                                        v = new_v;
-                                    }
-                                    // Eigenvalue
-                                    let v_f32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
-                                    let mut ev_sum = 0.0f64;
-                                    for vi in 0..actual_n {
-                                        let off = vi * dim_c;
-                                        let c = &centered_buf[off..off + dim_c];
-                                        let dot = dot64(c, &v_f32);
-                                        ev_sum += dot * dot;
-                                    }
-                                    let eigenvalue = ev_sum / actual_n as f64;
-                                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    evecs.push(v.clone());
-                                    if etx.send(EigenMsg { eigenvalue, eigenvector: v, elapsed_ms }).is_err() {
-                                        break; // receiver dropped
-                                    }
-                                    ki += 1;
-                                }
+                                // A dropped receiver (restart or quit)
+                                // stops the computation at its next event.
+                                pca::compute(&buf, dim_c, &plan, &eigen_target_clone, &mut |event| etx.send(event).is_ok());
                             });
                         } else {
                             phase2_done = true;
@@ -725,16 +676,18 @@ pub(super) fn run_interactive_explore(
             && let Some(ref rx) = eigen_rx {
                 loop {
                     match rx.try_recv() {
-                        Ok(msg) => {
-                            eigenvalues.push(msg.eigenvalue);
-                            eigenvectors.push(msg.eigenvector);
+                        Ok(PcEvent::Stage(stage)) => { pc_stage = Some(stage); }
+                        Ok(PcEvent::Component { eigenvalue, eigenvector, elapsed_ms }) => {
+                            eigenvalues.push(eigenvalue);
+                            eigenvectors.push(eigenvector);
                             avg_eigen_ms = if eigenvalues.len() > 1 {
-                                (avg_eigen_ms * (eigenvalues.len() - 1) as f64 + msg.elapsed_ms) / eigenvalues.len() as f64
-                            } else { msg.elapsed_ms };
+                                (avg_eigen_ms * (eigenvalues.len() - 1) as f64 + elapsed_ms) / eigenvalues.len() as f64
+                            } else { elapsed_ms };
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
                             phase3_done = true;
+                            pc_elapsed.get_or_insert(pc_started.elapsed().as_secs_f64());
                             // Kick off Phase 4 (projection) if we have eigenvectors
                             if eigenvectors.len() >= 3 {
                                 let buf = std::sync::Arc::new(vector_buf.clone());
@@ -857,17 +810,28 @@ pub(super) fn run_interactive_explore(
                 else { format!("dists:{}/{}", all_dists.len(), total_pairs) };
             let et = eigen_target.load(std::sync::atomic::Ordering::Relaxed);
             let e_status = if phase3_done { format!("eigen:{}", eigenvalues.len()) }
-                else {
+                else if let (true, Some(stage)) = (eigenvalues.is_empty(), &pc_stage) {
+                    // Before the first component, the method's own
+                    // stage is the progress (e-means updates).
+                    stage.clone()
+                } else {
                     let rem = et.saturating_sub(eigenvalues.len());
                     let eta = rem as f64 * avg_eigen_ms / 1000.0;
-                    format!("eigen:{}/{} eta:{:.0}s", eigenvalues.len(), et, eta)
+                    format!("eigen[{}]:{}/{} eta:{:.0}s", pc_plan.method.name(), eigenvalues.len(), et, eta)
                 };
             format!("{} {} | {}", spinner, d_status, e_status)
         } else if !phase4_done {
             format!("{} Projecting...", spinner)
         } else {
             let t = *final_elapsed.get_or_insert(elapsed);
-            format!("  Ready — {} vectors, {:.1}s total", vectors_loaded, t)
+            // Name the PC method, what it cost, and what it reported:
+            // the figures one method is compared to another by.
+            let pcs = match (pc_elapsed, &pc_stage) {
+                (Some(secs), Some(stage)) => format!(" | PCs: {} {:.2}s ({})", pc_plan.method.name(), secs, stage),
+                (Some(secs), None) => format!(" | PCs: {} {:.2}s", pc_plan.method.name(), secs),
+                (None, _) => String::new(),
+            };
+            format!("  Ready — {} vectors, {:.1}s total{}", vectors_loaded, t, pcs)
         };
         if let Some((msg, at)) = &save_flash {
             if at.elapsed() < std::time::Duration::from_secs(4) {
@@ -987,6 +951,7 @@ pub(super) fn run_interactive_explore(
                     Line::from("   Space                           Double sample size"),
                     Line::from("   + / =                           Increase sample by 50%"),
                     Line::from("   r                               Reset sample size + rotations"),
+                    Line::from(format!("   e                               Cycle PC method (now: {}) and recompute", pc_plan.method.name())),
                     Line::from("   Esc / Ctrl-D (while loading)    Stop in-flight processing"),
                     Line::from("   Esc / Ctrl-D ×2 (when idle)     Return to the dataset picker"),
                     Line::from("   Ctrl-C                          Quit immediately (no picker)"),
@@ -1297,6 +1262,13 @@ pub(super) fn run_interactive_explore(
                             pc_axes[2] = pc_axes[1];
                             pc_axes[1] = pc_axes[0];
                             pc_axes[0] = tmp;
+                        }
+                        // Cycle the principal-component method and
+                        // recompute over the same sample size.
+                        KeyCode::Char('e') => {
+                            pc_plan.method = pc_plan.method.next();
+                            restart = true;
+                            break;
                         }
                         // Page Up/Down for view switching
                         KeyCode::PageDown => { view_mode = (view_mode + 1) % NUM_VIEWS; }

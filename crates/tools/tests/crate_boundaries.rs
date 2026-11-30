@@ -65,7 +65,7 @@ const STRIDE_MARKS: &[&str] = &["xvec_record_bytes", "record_bytes", "entry_size
 const LAYERS: &[&[&str]] = &[
     &["veks-datatypes", "veks-completion-derive", "veks-anode", "veks-studies", "tools"],
     &["veks-simd", "veks-completion"],
-    &["veks-apicore", "slabtastic"],
+    &["veks-apicore", "slabtastic", "veks-cluster"],
     &["veks-io", "veks-transport"],
     &["vectordata"],
     &["veks-core", "vecd"],

@@ -613,6 +613,8 @@ fn complete_config_set(partial: &str, ctx: &[&str]) -> Vec<String> {
             "cache".to_string(),
             "palette".to_string(),
             "curve".to_string(),
+            "pc_method".to_string(),
+            "pc_clusters".to_string(),
             "update_check".to_string(),
             "offline".to_string(),
         ],
@@ -621,6 +623,10 @@ fn complete_config_set(partial: &str, ctx: &[&str]) -> Vec<String> {
             .map(|s| s.to_string())
             .collect(),
         Some(&"curve") => crate::config::ui_curve_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        Some(&"pc_method") => crate::config::ui_pc_method_names()
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -652,7 +658,7 @@ fn complete_config_set(partial: &str, ctx: &[&str]) -> Vec<String> {
 /// Tab-completion for `config get <key>` — the same key set as
 /// `config set`.
 fn complete_config_get(partial: &str, _ctx: &[&str]) -> Vec<String> {
-    ["cache", "palette", "curve", "update_check", "offline"]
+    ["cache", "palette", "curve", "pc_method", "pc_clusters", "update_check", "offline"]
         .iter()
         .filter(|k| partial.is_empty() || k.starts_with(partial))
         .map(|k| k.to_string())
@@ -1348,24 +1354,24 @@ fn dispatch(invoked: &str, argv: Vec<String>, host: &Host) -> i32 {
             ConfigCmd::Get { key } => match key.as_deref() {
                 None => crate::config::show(),
                 Some("cache") => crate::config::get_cache(),
-                Some(k @ ("palette" | "curve")) => crate::config::get_ui_setting(k),
+                Some(k @ ("palette" | "curve" | "pc_method" | "pc_clusters")) => crate::config::get_ui_setting(k),
                 Some("update_check") => crate::config::get_update_check(),
                 Some("offline") => crate::config::get_offline(),
                 Some(other) => {
                     eprintln!(
-                        "unknown config key '{other}' (keys: cache, palette, curve, update_check, offline; or `config get` for all)"
+                        "unknown config key '{other}' (keys: cache, palette, curve, pc_method, pc_clusters, update_check, offline; or `config get` for all)"
                     );
                     2
                 }
             },
             ConfigCmd::Set { key, value, force } => match key.as_str() {
                 "cache" => crate::config::set_cache(std::path::Path::new(&value), force),
-                k @ ("palette" | "curve") => crate::config::set_ui_setting(k, &value),
+                k @ ("palette" | "curve" | "pc_method" | "pc_clusters") => crate::config::set_ui_setting(k, &value),
                 "update_check" => crate::config::set_update_check(&value),
                 "offline" => crate::config::set_offline(&value),
                 other => {
                     eprintln!(
-                        "unknown config key '{other}' (settable keys: cache, palette, curve, update_check, offline)"
+                        "unknown config key '{other}' (settable keys: cache, palette, curve, pc_method, pc_clusters, update_check, offline)"
                     );
                     2
                 }

@@ -2619,7 +2619,7 @@ fn extract_scalar_by_predicate_index() {
 /// All non-feature-gated command paths in the registry.
 const ALL_COMMANDS: &[&str] = &[
     // analyze
-    "analyze check-endian", "analyze compare-files", "analyze compute-info",
+    "analyze check-endian", "analyze codebook-recall", "analyze compare-files", "analyze compute-info",
     "analyze describe", "analyze file", "analyze find",
     "analyze find-duplicates", "analyze find-zeros",
     "analyze display-histogram", "analyze model-diff",

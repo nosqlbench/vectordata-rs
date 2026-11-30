@@ -24,6 +24,7 @@ pub mod analyze_fvecs_check_knnutils;
 pub mod analyze_predicate_forms;
 pub mod analyze_predicate_summary;
 pub mod analyze_find_duplicates;
+pub mod analyze_codebook_recall;
 pub mod analyze_find_zeros;
 pub mod analyze_find;
 pub mod analyze_histogram;
@@ -133,6 +134,7 @@ pub fn register_all(registry: &mut CommandRegistry) {
     registry.register("analyze compare-files", analyze_compare::factory);
     #[cfg(feature = "knnutils")]
     registry.register("analyze fvecs-check-knnutils", analyze_fvecs_check_knnutils::factory);
+    registry.register("analyze codebook-recall", analyze_codebook_recall::factory);
     registry.register("analyze compute-info", info_compute::factory);
     registry.register("analyze describe", describe::factory);
     registry.register("analyze describe-dataset", describe_dataset::factory);

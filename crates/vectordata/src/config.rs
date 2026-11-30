@@ -580,13 +580,23 @@ pub fn ui_curve_names() -> Vec<&'static str> {
     crate::explore::palette::ALL_CURVES.iter().map(|c| c.name()).collect()
 }
 
-/// Print one UI setting (`palette` / `curve`): the configured value
-/// or the project standard when unset.
+/// Canonical principal-component method names for `config set
+/// pc_method` and `explore --pc-method`; see [`ui_palette_names`].
+#[cfg(feature = "explore")]
+pub fn ui_pc_method_names() -> Vec<&'static str> {
+    crate::explore::pca::ALL_PC_METHODS.iter().map(|m| m.name()).collect()
+}
+
+/// Print one UI setting (`palette` / `curve` / `pc_method` /
+/// `pc_clusters`): the configured value or the project standard when
+/// unset.
 #[cfg(feature = "explore")]
 pub fn get_ui_setting(key: &str) -> i32 {
     let standard = match key {
-        "palette" => crate::explore::palette::Palette::default().name(),
-        "curve" => crate::explore::palette::Curve::default().name(),
+        "palette" => crate::explore::palette::Palette::default().name().to_string(),
+        "curve" => crate::explore::palette::Curve::default().name().to_string(),
+        "pc_method" => crate::explore::pca::PcMethod::default().name().to_string(),
+        "pc_clusters" => crate::explore::pca::DEFAULT_PC_CLUSTERS.to_string(),
         _ => { eprintln!("unknown UI setting '{key}'"); return 2; }
     };
     match crate::settings::setting_value(key) {
@@ -596,13 +606,34 @@ pub fn get_ui_setting(key: &str) -> i32 {
     0
 }
 
-/// Validate and persist a UI setting (`palette` / `curve`) to
-/// `settings.yaml` via the comment-preserving line editor.
+/// What `config set pc_clusters` saves for `value`: the count, or why
+/// it is not one the e-means method can train.
+#[cfg(feature = "explore")]
+fn pc_clusters_value(value: &str) -> Result<usize, String> {
+    let least = crate::explore::pca::MIN_PC_CLUSTERS;
+    match value.trim().parse::<usize>() {
+        Ok(k) if k >= least => Ok(k),
+        _ => Err(format!("pc_clusters '{}' is not a whole number of at least {least}", value.trim())),
+    }
+}
+
+/// Validate and persist a UI setting (`palette` / `curve` /
+/// `pc_method` / `pc_clusters`) to `settings.yaml` via the
+/// comment-preserving line editor.
 #[cfg(feature = "explore")]
 pub fn set_ui_setting(key: &str, value: &str) -> i32 {
+    if key == "pc_clusters" {
+        return match pc_clusters_value(value).and_then(|k| {
+            crate::settings::write_setting(key, &k.to_string()).map(|path| (k, path))
+        }) {
+            Ok((k, path)) => { println!("{key} = {k}\nSaved to {}", path.display()); 0 }
+            Err(e) => { eprintln!("error: {e}"); 1 }
+        };
+    }
     let valid = match key {
         "palette" => ui_palette_names(),
         "curve" => ui_curve_names(),
+        "pc_method" => ui_pc_method_names(),
         _ => { eprintln!("unknown UI setting '{key}'"); return 2; }
     };
     let value = value.trim().to_lowercase();
@@ -1166,6 +1197,20 @@ fn dir_size(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// **`config set pc_clusters` saves a count e-means can train**:
+    /// a whole number of at least 2, and nothing else.
+    #[cfg(feature = "explore")]
+    #[test]
+    fn pc_clusters_is_a_whole_number_of_at_least_two() {
+        assert_eq!(super::pc_clusters_value(" 256 "), Ok(256));
+        assert_eq!(super::pc_clusters_value("2"), Ok(2));
+        for wrong in ["1", "0", "-4", "2.5", "many", ""] {
+            let err = super::pc_clusters_value(wrong).unwrap_err();
+            assert!(err.contains("not a whole number of at least 2"), "{wrong}: {err}");
+        }
+        assert_eq!(super::ui_pc_method_names(), ["power", "emeans"]);
+    }
+
     use super::*;
 
     /// **`disable`/`enable` change the set only when asked for a

@@ -4,6 +4,36 @@
 
 ### Added
 
+- **Crate `veks-cluster`: k-means codebook trainers.** `emeans` is
+  e-means — mini-batch k-means with an exponential moving average of
+  each cluster's mass and position, a cosine-annealed step, a batch
+  size and initial step from fitted power laws (`Recipe`), and revival
+  of starved clusters by splitting — after Algorithm 1 of "E-Means:
+  Scaling Laws for Mini-Batch K-Means" with the constants of the Faiss
+  `contrib/e_means` reference. `lloyd` is the full-batch baseline from
+  the same initial centroids, and `assign` / `objective` score a
+  finished codebook. Both trainers return one `Clustering` (centroids,
+  last-pass labels and counts, per-pass objective, time, imbalance and
+  splits) and report progress through a callback that can cancel.
+  Euclidean, `f32` rows only.
+- **`veks analyze codebook-recall`** reports what a k-means codebook is
+  worth to a search, by trainer. It trains a codebook on the base with
+  e-means and with Lloyd from the same initial centroids, files the base
+  under each as an inverted file, answers every query at a range of
+  probe counts, and prints each trainer's passes, training time, mean
+  squared error, list imbalance and splits, then its recall and the
+  fraction of the base scanned at each probe count, against the
+  dataset's ground truth. `--output` writes the report as JSON.
+  `veks-cluster` gains `InvertedFile` and `recall_at_probes`, which do
+  the filing, the search and the scoring.
+- **`explore --pc-method power|emeans`** (`pc_method:` in
+  `settings.yaml`, `e` in the explorer) selects how principal
+  components are computed. `emeans` clusters the sample with e-means
+  (`--pc-clusters`, `pc_clusters:`, standard 256) and takes the
+  components of the mass-weighted centroids: the between-cluster
+  components, whose eigenvalues are at most the sample's. The status
+  line names the method and its time, and for `emeans` the clustering's
+  time, mean squared error and splits.
 - **`vectordata datasets explore`** is the explorer, beside the other
   dataset commands, and takes `--configdir`, `--catalog` and `--at` as
   they do. `vectordata explore` stays as its short form, with the same
@@ -48,6 +78,11 @@
 
 ### Changed
 
+- **The explorer's power iteration runs across cores.** Each pass over
+  the sample is summed in fixed-size tasks in a fixed order, so the
+  components are the same bits at any thread count. Components stop at
+  the rank of the sample (one fewer than its vectors) rather than
+  running on into zero eigenvalues.
 - **`#[derive(VeksCli)]` refuses any `#[arg]` or `#[command]` key it
   does not implement, at compile time.** It ignored them, so a
   declaration carried over from clap (`hide`, `last`,

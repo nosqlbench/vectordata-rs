@@ -26,6 +26,7 @@ each run against the synthetic-1k test fixture.
 | `analyze check-endian` | Verify endianness of a vector file |
 | `analyze file` | Low-level file metadata |
 | `analyze survey` | Survey slab field distributions |
+| `analyze codebook-recall` | Train k-means codebooks (e-means, Lloyd) on the base and report each one's inverted-file recall and scanned fraction against the ground truth |
 
 ---
 

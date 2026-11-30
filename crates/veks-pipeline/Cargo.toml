@@ -81,6 +81,8 @@ quick-xml = "0.36"
 signal-hook = "0.3"
 slabtastic = { path = "../slabtastic", version = "=4.4.0" }
 veks-simd = { path = "../veks-simd", version = "=4.4.0" }
+# The codebook trainers and the inverted file `analyze codebook-recall` measures.
+veks-cluster = { path = "../veks-cluster", version = "=4.4.0" }
 # Pure-Rust sgemm (the engine under faer) for the matrix-multiply KNN
 # scans; `x86-v4` turns on its AVX-512 kernels.
 gemm = { version = "0.19", default-features = false, features = ["std", "rayon", "x86-v4"] }

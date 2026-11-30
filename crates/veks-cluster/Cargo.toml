@@ -1,0 +1,23 @@
+[package]
+name = "veks-cluster"
+version = "4.4.0"
+edition = "2024"
+description = "K-means codebook trainers for vectordata and veks: e-means (mini-batch EMA with fitted batch and step laws) and a Lloyd baseline, over the veks-simd kernels"
+license = "Apache-2.0"
+homepage = "https://github.com/nosqlbench/vectordata-rs"
+repository = "https://github.com/nosqlbench/vectordata-rs"
+keywords = ["kmeans", "clustering", "vector", "quantization"]
+categories = ["mathematics", "science"]
+
+[dependencies]
+# Nearest-centroid assignment runs on the native squared-L2 kernel.
+veks-simd = { path = "../veks-simd", version = "=4.4.0" }
+# Assignment is the whole cost of a k-means step; it runs across cores.
+rayon = "1"
+# Seeded initial centroids, epoch orders and donor draws: one generator,
+# so a seed names one run.
+rand = "0.9"
+rand_xoshiro = "0.7"
+
+[lints]
+workspace = true

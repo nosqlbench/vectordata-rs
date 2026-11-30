@@ -627,6 +627,16 @@ pub(super) fn install_abort_handler(flag: std::sync::Arc<std::sync::atomic::Atom
     }
 }
 
+/// The native f32 inner product, resolved once for the process.
+static DOT_F32: std::sync::LazyLock<veks_simd::DistFnF32> =
+    std::sync::LazyLock::new(|| veks_simd::Kernels::detected().dot_f32());
+
+/// `a · b` on the native SIMD kernel, widened to f64 for the analytics.
+#[inline]
+pub(super) fn dot64(a: &[f32], b: &[f32]) -> f64 {
+    DOT_F32(a, b) as f64
+}
+
 /// Normalize a vector to unit length.
 pub(super) fn normalize(v: &mut [f64]) {
     let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();

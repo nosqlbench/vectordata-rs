@@ -6444,8 +6444,10 @@ dependencies = [
  "tower-http",
  "unicode-width 0.2.0",
  "url",
+ "vectordata",
  "veks-anode",
  "veks-apicore",
+ "veks-cluster",
  "veks-completion",
  "veks-completion-derive",
  "veks-datatypes",
@@ -6531,6 +6533,16 @@ dependencies = [
  "url",
  "vectordata",
  "veks-datatypes",
+]
+
+[[package]]
+name = "veks-cluster"
+version = "4.4.0"
+dependencies = [
+ "rand 0.9.5",
+ "rand_xoshiro",
+ "rayon",
+ "veks-simd",
 ]
 
 [[package]]
@@ -6657,6 +6669,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "vectordata",
+ "veks-cluster",
  "veks-completion",
  "veks-completion-derive",
  "veks-core",

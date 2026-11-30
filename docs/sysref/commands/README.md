@@ -19,6 +19,7 @@ Every command with a working example run against the
 | [analyze file](./analyze-file.md) | Low-level file metadata |
 | [analyze explain-partitions](./analyze-explain-partitions.md) | Trace query through partition oracle creation |
 | [analyze check-endian](./analyze-check-endian.md) | Verify byte order |
+| [analyze codebook-recall](./analyze-codebook-recall.md) | Inverted-file recall of k-means codebooks, by trainer (e-means, Lloyd) |
 
 ## Compute
 

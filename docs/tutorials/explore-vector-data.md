@@ -137,8 +137,47 @@ gracefully to per-index calls.
 | `?` | Toggle help overlay |
 | `/` | Toggle per-view theory description |
 | `r` | Restart computation |
+| `e` | Cycle the principal-component method (`power` / `emeans`) and recompute |
 | `+` `-` | Adjust sample size |
 | `q` | Quit |
+
+### Principal-component method (`e`, `--pc-method`)
+
+The eigenvalue, loadings and scatter views all come from one
+computation, and there are two ways to run it:
+
+| Method | What it computes |
+|--------|------------------|
+| `power` (standard) | Power iteration on the centred sample: the components of the sample's covariance. |
+| `emeans` | The sample is clustered with e-means (`--pc-clusters` centroids, standard 256, 2 epochs), then the same iteration runs on the centroids, each weighted by the vectors it stands for. |
+
+```bash
+veks interact explore --dataset my-dataset --pc-method emeans --pc-clusters 512
+
+# or as the default for every session
+vectordata config set pc_method emeans
+vectordata config set pc_clusters 512
+```
+
+`emeans` gives the **between-cluster** components. The variance inside
+a cluster is left out, so every eigenvalue is at most the sample's,
+there are at most `clusters − 1` components, and the scree, cumulative
+variance and intrinsic-dimension figures read low by whatever the
+clusters do not explain. More clusters close that gap and cost more
+time. The cluster count is capped at one per 8 sampled vectors; a
+sample too small to cluster falls back to `power` and says so.
+
+It is also a test bed for the trainer itself: e-means is the codebook
+trainer a vector-search index would use (crate `veks-cluster`), and the
+status line reports what the run over the vectors on screen cost —
+
+```
+Ready — 50000 vectors, 1.9s total | PCs: emeans 0.18s (e-means k=256 0.18s mse=45.9664 splits=75; between-cluster PCs)
+```
+
+— the clustering's time, its mean squared error against the centroids,
+and how many starved clusters it revived by splitting. Press `e` to
+recompute with the other method over the same sample and compare.
 
 ### PCA scatter palette / curve (`p` and `f`)
 

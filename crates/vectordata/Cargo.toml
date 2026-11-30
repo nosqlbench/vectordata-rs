@@ -61,6 +61,8 @@ veks-completion-derive = { path = "../veks-completion-derive", optional = true, 
 # --no-default-features ...) drop them out. The SIMD kernels are pure
 # Rust (`veks-simd`), so `explore` needs no C toolchain.
 veks-simd = { path = "../veks-simd", version = "=4.4.0", optional = true }
+# The e-means codebook trainer behind `explore --pc-method emeans`.
+veks-cluster = { path = "../veks-cluster", version = "=4.4.0", optional = true }
 rand_xoshiro = { version = "0.7", optional = true }
 rand = { version = "0.9", optional = true }
 rayon = { version = "1", optional = true }
@@ -79,12 +81,13 @@ cli = ["dep:veks-completion", "dep:veks-completion-derive"]
 # Enables the `vectordata explore` interactive TUI subcommand. The
 # crossterm/ratatui/unicode-width terminal stack is already a hard
 # dep of vectordata for the existing datasets browser; this feature
-# only adds the analytic stack (veks-simd, rand, rand_xoshiro, rayon)
+# only adds the analytic stack (veks-simd, veks-cluster, rand, rand_xoshiro, rayon)
 # plus a POSIX SIGINT handler (signal-hook, no-op on Windows).
 # Library users who want a smaller dep tree can drop it with
 # --no-default-features.
 explore = [
     "dep:veks-simd",
+    "dep:veks-cluster",
     "dep:rand_xoshiro",
     "dep:rand",
     "dep:rayon",
