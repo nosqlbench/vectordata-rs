@@ -11,12 +11,31 @@
   wizard and the schema sidecar's template text now use it; the two
   places that rendered a null-placeholder predicate and replaced
   `NULL` with `?` are gone.
+- **Breaking: decimal, arbitrary-precision integer and validated text
+  are value kinds.** `MValue::Decimal { scale, unscaled }`,
+  `MValue::Varint(bytes)` and `MValue::TextValidated(text)` are new
+  variants; a record field with one of those tags now decodes to it,
+  where the first two decoded to `MValue::Bytes` (a decimal losing its
+  scale) and the third to `MValue::Text`. An exhaustive match on
+  `MValue` must handle all three. The packaged vernaculars write the
+  numbers as numbers (as text in JSON, to keep precision), SQL types
+  both `NUMERIC`, CDDL `decfrac` / `integer`. `mnode::integer_digits` /
+  `decimal_digits` write the digits. The wire format is unchanged. The
+  node enums stay exhaustive by decision: a new kind is a compile error
+  downstream, never a silent fall-through.
+- **`MValue::fingerprint` states what a container holds, not how
+  many.** One element fingerprint when every element has the same one,
+  none when the container is empty or mixed — so two lists of text are
+  one structure whatever their lengths. `MValue::default_for(tag)` is a
+  type's default value. Together they are how a layout record is
+  written, from records or from a schema.
 - **Predicate shapes.** `veks_anode::pnode::shape` defines a flat
   conjunction's conditions in canonical order and the stable,
   label-safe key for them, `field.access` joined by `_`
   (`citation_percentile.range_topic_l3.eq`) — the `form` id uniform
   profiles already publish, now one definition the uniform generator
   shares, extended to every operator.
+- `TypeTag::ALL` and `TypeTag::from_name` complete the tag surface.
 - **`veks merkle compare --left <dir> --right <dir>`** compares two
   directory hierarchies by their merkle trees, file for file by path
   relative to each root. A file is compared when either side holds a

@@ -195,9 +195,14 @@ pub(crate) fn mvalue_to_json(value: &MValue) -> serde_json::Value {
             "{}.{:09}", epoch_seconds, nano_adjust
         )),
         MValue::EnumOrd(o) => Value::from(*o),
-        MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s)
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s)
         | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => Value::String(s.clone()),
         MValue::Bytes(b) => Value::String(hex_encode(b)),
+        // As text: a JSON number would lose the precision these exist for.
+        MValue::Decimal { scale, unscaled } => {
+            Value::String(veks_core::formats::mnode::decimal_digits(*scale, unscaled))
+        }
+        MValue::Varint(v) => Value::String(veks_core::formats::mnode::integer_digits(v)),
         MValue::UuidV1(u) | MValue::UuidV7(u) | MValue::Ulid(u) => Value::String(format_uuid(u)),
         MValue::List(items) | MValue::Set(items) => {
             Value::Array(items.iter().map(mvalue_to_json).collect())

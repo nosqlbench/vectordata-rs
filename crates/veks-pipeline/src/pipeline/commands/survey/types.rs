@@ -102,8 +102,11 @@ impl WireEncoding {
             Int(_) | Int32(_) | Short(_) | Float(_) | Float32(_) | Half(_) | Millis(_) | Nanos { .. } | EnumOrd(_) => {
                 WireEncodingKind::Numeric
             }
-            Text(_) | Ascii(_) | EnumStr(_) | Date(_) | Time(_) | DateTime(_) => WireEncodingKind::Textual,
-            Bytes(_) => WireEncodingKind::Bytes,
+            Text(_) | TextValidated(_) | Ascii(_) | EnumStr(_) | Date(_) | Time(_) | DateTime(_) => WireEncodingKind::Textual,
+            // Arbitrary-precision numbers stay with bytes here, as they
+            // were when the codec decoded them to bytes: every numeric
+            // measure works in `f64`, which cannot hold them.
+            Bytes(_) | Decimal { .. } | Varint(_) => WireEncodingKind::Bytes,
             UuidV1(_) | UuidV7(_) | Ulid(_) => WireEncodingKind::Identifier,
             List(_) | Map(_) | Array(_, _) | Set(_) | TypedMap(_) => WireEncodingKind::Collection,
             Null => WireEncodingKind::Null,

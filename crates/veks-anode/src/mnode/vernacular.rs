@@ -32,7 +32,7 @@ pub fn to_sql_schema(node: &MNode) -> String {
 
 fn sql_value(value: &MValue) -> String {
     match value {
-        MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s) => {
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s) => {
             format!("'{}'", s.replace('\'', "''"))
         }
         MValue::Int(v) | MValue::Millis(v) => format!("{}", v),
@@ -68,6 +68,8 @@ fn sql_value(value: &MValue) -> String {
                 .collect();
             format!("MAP({})", inner.join(", "))
         }
+        MValue::Decimal { scale, unscaled } => crate::mnode::decimal_digits(*scale, unscaled),
+        MValue::Varint(v) => crate::mnode::integer_digits(v),
     }
 }
 
@@ -82,7 +84,8 @@ fn sql_type(tag: &TypeTag) -> &'static str {
         TypeTag::Float32 => "REAL",
         TypeTag::Half => "SMALLINT",
         TypeTag::Bool => "BOOLEAN",
-        TypeTag::Bytes | TypeTag::Decimal | TypeTag::Varint => "BLOB",
+        TypeTag::Bytes => "BLOB",
+        TypeTag::Decimal | TypeTag::Varint => "NUMERIC",
         TypeTag::Null => "TEXT",
         TypeTag::Date => "DATE",
         TypeTag::Time => "TIME",
@@ -116,7 +119,7 @@ pub fn to_cql_schema(node: &MNode) -> String {
 
 fn cql_value(value: &MValue) -> String {
     match value {
-        MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s) => {
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s) => {
             format!("'{}'", s.replace('\'', "''"))
         }
         MValue::Int(v) | MValue::Millis(v) => format!("{}", v),
@@ -163,6 +166,8 @@ fn cql_value(value: &MValue) -> String {
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
+        MValue::Decimal { scale, unscaled } => crate::mnode::decimal_digits(*scale, unscaled),
+        MValue::Varint(v) => crate::mnode::integer_digits(v),
     }
 }
 
@@ -211,7 +216,7 @@ pub fn to_cddl(node: &MNode) -> String {
 /// Render an MValue as a CDDL literal
 pub fn to_cddl_value(value: &MValue) -> String {
     match value {
-        MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s)
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s)
         | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => {
             format!("\"{}\"", s)
         }
@@ -245,6 +250,8 @@ pub fn to_cddl_value(value: &MValue) -> String {
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
+        MValue::Decimal { scale, unscaled } => crate::mnode::decimal_digits(*scale, unscaled),
+        MValue::Varint(v) => crate::mnode::integer_digits(v),
     }
 }
 
@@ -268,7 +275,9 @@ fn cddl_type(tag: &TypeTag) -> &'static str {
         TypeTag::Float | TypeTag::Float32 => "float",
         TypeTag::Half => "float16",
         TypeTag::Bool => "bool",
-        TypeTag::Bytes | TypeTag::Decimal | TypeTag::Varint => "bstr",
+        TypeTag::Bytes => "bstr",
+        TypeTag::Decimal => "decfrac",
+        TypeTag::Varint => "integer",
         TypeTag::Null => "null",
         TypeTag::Date | TypeTag::Time | TypeTag::DateTime => "tstr",
         TypeTag::Nanos => "int",

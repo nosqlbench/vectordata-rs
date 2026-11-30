@@ -117,7 +117,7 @@ impl ByteOrCharLengthRangeMeasure {
 impl Measure for ByteOrCharLengthRangeMeasure {
     fn observe(&mut self, value: &MValue, _ctx: &MeasureCtx) {
         match value {
-            MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s)
+            MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s)
             | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => {
                 let cs = s.chars().count() as u64;
                 self.char_count += 1;

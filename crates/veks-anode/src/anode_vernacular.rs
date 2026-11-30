@@ -42,9 +42,42 @@ pub enum Vernacular {
     Readout,
     /// Rust Display trait output.
     Display,
+    /// The shape: what the node constrains or holds, with its values
+    /// removed. For a predicate, its [shape key](crate::pnode::shape)
+    /// (`citation_percentile.range_topic_l3.eq`); for a record, its
+    /// fields as `name.type` joined by `_`.
+    Shape,
 }
 
 impl Vernacular {
+    /// Every packaged vernacular.
+    pub const ALL: [Vernacular; 14] = [
+        Self::Cddl, Self::CddlValue, Self::Sql, Self::SqlSchema, Self::Sqlite, Self::SqliteSchema,
+        Self::Cql, Self::CqlSchema, Self::Json, Self::Jsonl, Self::Yaml, Self::Readout,
+        Self::Display, Self::Shape,
+    ];
+
+    /// The vernacular's canonical name: what [`parse`](Self::parse)
+    /// reads back.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cddl => "cddl",
+            Self::CddlValue => "cddl-value",
+            Self::Sql => "sql",
+            Self::SqlSchema => "sql-schema",
+            Self::Sqlite => "sqlite",
+            Self::SqliteSchema => "sqlite-schema",
+            Self::Cql => "cql",
+            Self::CqlSchema => "cql-schema",
+            Self::Json => "json",
+            Self::Jsonl => "jsonl",
+            Self::Yaml => "yaml",
+            Self::Readout => "readout",
+            Self::Display => "display",
+            Self::Shape => "shape",
+        }
+    }
+
     /// Parse a vernacular name from a string.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
@@ -61,16 +94,37 @@ impl Vernacular {
             "yaml" => Some(Self::Yaml),
             "readout" => Some(Self::Readout),
             "display" => Some(Self::Display),
+            "shape" => Some(Self::Shape),
             _ => None,
         }
     }
 }
 
 /// Render an ANode to text in the given vernacular.
+///
+/// Every packaged vernacular but [`Vernacular::Shape`] renders every
+/// node. A predicate with no shape — a disjunction, an indexed field —
+/// renders here as the sentence saying why; a caller that must tell a
+/// refusal from a rendering uses [`try_render`].
 pub fn render(node: &ANode, vernacular: Vernacular) -> String {
-    match node {
-        ANode::MNode(m) => render_mnode(m, vernacular),
-        ANode::PNode(p) => render_pnode(p, vernacular),
+    try_render(node, vernacular).unwrap_or_else(|e| e)
+}
+
+/// Render an ANode to text in the given vernacular, or say why the
+/// vernacular cannot.
+pub fn try_render(node: &ANode, vernacular: Vernacular) -> Result<String, String> {
+    match (node, vernacular) {
+        (ANode::PNode(p), Vernacular::Shape) => crate::pnode::shape::Shape::of(p)
+            .map(|shaped| shaped.shape.key())
+            .map_err(|e| format!("the shape vernacular cannot render this predicate: {e}")),
+        (ANode::MNode(m), Vernacular::Shape) => Ok(m
+            .fields
+            .iter()
+            .map(|(name, value)| format!("{name}.{}", value.tag().name()))
+            .collect::<Vec<_>>()
+            .join("_")),
+        (ANode::MNode(m), _) => Ok(render_mnode(m, vernacular)),
+        (ANode::PNode(p), _) => Ok(render_pnode(p, vernacular)),
     }
 }
 
@@ -87,6 +141,7 @@ fn render_mnode(m: &MNode, vernacular: Vernacular) -> String {
         Vernacular::Yaml => render_mnode_yaml(m),
         Vernacular::Readout => render_mnode_readout(m, 0),
         Vernacular::Display => format!("{}", m),
+        Vernacular::Shape => unreachable!("rendered by try_render"),
     }
 }
 
@@ -101,6 +156,7 @@ fn render_pnode(p: &pnode::PNode, vernacular: Vernacular) -> String {
         Vernacular::Yaml => render_pnode_yaml(p, 0),
         Vernacular::Readout => render_pnode_readout(p, 0),
         Vernacular::Display => format!("{}", p),
+        Vernacular::Shape => unreachable!("rendered by try_render"),
     }
 }
 
@@ -147,7 +203,7 @@ enum JsonValue {
 
 fn mvalue_to_json(v: &MValue) -> JsonValue {
     match v {
-        MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s)
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s)
         | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => {
             JsonValue::Str(s.clone())
         }
@@ -190,6 +246,11 @@ fn mvalue_to_json(v: &MValue) -> JsonValue {
                 (format!("{}", k), mvalue_to_json(v))
             }).collect())
         }
+        // As text: a JSON number would lose the precision these exist for.
+        MValue::Decimal { scale, unscaled } => {
+            JsonValue::Str(crate::mnode::decimal_digits(*scale, unscaled))
+        }
+        MValue::Varint(v) => JsonValue::Str(crate::mnode::integer_digits(v)),
     }
 }
 
@@ -350,7 +411,7 @@ fn render_yaml_field(lines: &mut Vec<String>, name: &str, value: &MValue, indent
 
 fn yaml_scalar(v: &MValue) -> String {
     match v {
-        MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s)
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s)
         | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => {
             if s.contains(':') || s.contains('#') || s.contains('\'')
                 || s.contains('"') || s.starts_with(' ') || s.is_empty()

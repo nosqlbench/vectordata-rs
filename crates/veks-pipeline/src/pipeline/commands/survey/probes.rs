@@ -107,7 +107,7 @@ impl SemanticProbe for LabelsetProbe {
     fn kind(&self) -> &'static str { "LabelsetProbe" }
     fn try_accept(&self, v: &MValue) -> Option<SemanticType> {
         let s = match v {
-            MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s) => s.as_str(),
+            MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s) => s.as_str(),
             _ => return None,
         };
         if !is_labelset_shape(s) { return None; }
@@ -265,7 +265,7 @@ impl SemanticProbe for EpochMillisPlausibility {
 
 fn as_text(v: &MValue) -> Option<&str> {
     match v {
-        MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s)
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s)
         | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => Some(s.as_str()),
         _ => None,
     }

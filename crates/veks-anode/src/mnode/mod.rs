@@ -100,13 +100,93 @@ pub enum MValue {
     Set(Vec<MValue>),
     /// Map of tagged key-value pairs.
     TypedMap(Vec<(MValue, MValue)>),
+    /// Arbitrary-precision decimal: the unscaled digits, as a
+    /// big-endian two's-complement integer, times ten to the minus
+    /// `scale`.
+    Decimal {
+        /// The power of ten the digits are divided by.
+        scale: i32,
+        /// The unscaled value, big-endian two's complement.
+        unscaled: Vec<u8>,
+    },
+    /// Arbitrary-precision integer, big-endian two's complement.
+    Varint(Vec<u8>),
+    /// UTF-8 text that was validated on write. The same value as
+    /// [`Text`](Self::Text) under a tag of its own, so a record keeps
+    /// the type it was written with.
+    TextValidated(String),
 }
 
 impl MValue {
+    /// The default value of a type: what a field of that type holds in
+    /// a [fingerprint](Self::fingerprint).
+    ///
+    /// A container comes back empty, which in a fingerprint means its
+    /// element type is not stated; an array's element tag is `Null` for
+    /// the same reason. This is how a layout record is written from a
+    /// schema that names types and holds no value to fingerprint.
+    ///
+    /// ```
+    /// use veks_anode::mnode::{MValue, TypeTag};
+    /// for tag in TypeTag::ALL {
+    ///     let default = MValue::default_for(tag);
+    ///     assert_eq!(default.tag(), tag);
+    ///     assert_eq!(default.fingerprint(), default);
+    /// }
+    /// ```
+    pub fn default_for(tag: TypeTag) -> MValue {
+        match tag {
+            TypeTag::Text => MValue::Text(String::new()),
+            TypeTag::Int => MValue::Int(0),
+            TypeTag::Float => MValue::Float(0.0),
+            TypeTag::Bool => MValue::Bool(false),
+            TypeTag::Bytes => MValue::Bytes(Vec::new()),
+            TypeTag::Null => MValue::Null,
+            TypeTag::EnumStr => MValue::EnumStr(String::new()),
+            TypeTag::EnumOrd => MValue::EnumOrd(0),
+            TypeTag::List => MValue::List(Vec::new()),
+            TypeTag::Map => MValue::Map(MNode::new()),
+            TypeTag::TextValidated => MValue::TextValidated(String::new()),
+            TypeTag::Ascii => MValue::Ascii(String::new()),
+            TypeTag::Int32 => MValue::Int32(0),
+            TypeTag::Short => MValue::Short(0),
+            TypeTag::Decimal => MValue::Decimal { scale: 0, unscaled: Vec::new() },
+            TypeTag::Varint => MValue::Varint(Vec::new()),
+            TypeTag::Float32 => MValue::Float32(0.0),
+            TypeTag::Half => MValue::Half(0),
+            TypeTag::Millis => MValue::Millis(0),
+            TypeTag::Nanos => MValue::Nanos { epoch_seconds: 0, nano_adjust: 0 },
+            TypeTag::Date => MValue::Date(String::new()),
+            TypeTag::Time => MValue::Time(String::new()),
+            TypeTag::DateTime => MValue::DateTime(String::new()),
+            TypeTag::UuidV1 => MValue::UuidV1([0u8; 16]),
+            TypeTag::UuidV7 => MValue::UuidV7([0u8; 16]),
+            TypeTag::Ulid => MValue::Ulid([0u8; 16]),
+            TypeTag::Array => MValue::Array(TypeTag::Null, Vec::new()),
+            TypeTag::Set => MValue::Set(Vec::new()),
+            TypeTag::TypedMap => MValue::TypedMap(Vec::new()),
+        }
+    }
+
     /// Create a structural fingerprint by replacing the value with a
     /// type-default placeholder.  Preserves the type tag (and for
     /// containers, the recursive structure) but strips all payload data.
+    ///
+    /// A container's fingerprint states what it holds, not how many:
+    /// one element fingerprint when every element has the same one, and
+    /// none when the container is empty or its elements disagree. Two
+    /// lists of text are therefore the same structure whatever their
+    /// lengths, and an empty container in a fingerprint means *element
+    /// type not stated*.
     pub fn fingerprint(&self) -> MValue {
+        /// The one fingerprint every item shares, if there is one.
+        fn uniform(items: &[MValue]) -> Vec<MValue> {
+            let mut prints = items.iter().map(MValue::fingerprint);
+            match prints.next() {
+                Some(first) if prints.all(|p| p == first) => vec![first],
+                _ => Vec::new(),
+            }
+        }
         match self {
             MValue::Text(_) => MValue::Text(String::new()),
             MValue::Int(_) => MValue::Int(0),
@@ -116,7 +196,7 @@ impl MValue {
             MValue::Null => MValue::Null,
             MValue::EnumStr(_) => MValue::EnumStr(String::new()),
             MValue::EnumOrd(_) => MValue::EnumOrd(0),
-            MValue::List(items) => MValue::List(items.iter().map(|v| v.fingerprint()).collect()),
+            MValue::List(items) => MValue::List(uniform(items)),
             MValue::Map(node) => MValue::Map(node.fingerprint()),
             MValue::Ascii(_) => MValue::Ascii(String::new()),
             MValue::Int32(_) => MValue::Int32(0),
@@ -131,11 +211,18 @@ impl MValue {
             MValue::UuidV1(_) => MValue::UuidV1([0u8; 16]),
             MValue::UuidV7(_) => MValue::UuidV7([0u8; 16]),
             MValue::Ulid(_) => MValue::Ulid([0u8; 16]),
-            MValue::Array(tag, items) => MValue::Array(*tag, items.iter().map(|v| v.fingerprint()).collect()),
-            MValue::Set(items) => MValue::Set(items.iter().map(|v| v.fingerprint()).collect()),
-            MValue::TypedMap(entries) => MValue::TypedMap(
-                entries.iter().map(|(k, v)| (k.fingerprint(), v.fingerprint())).collect(),
-            ),
+            MValue::Array(tag, items) => MValue::Array(*tag, uniform(items)),
+            MValue::Set(items) => MValue::Set(uniform(items)),
+            MValue::TypedMap(entries) => {
+                let mut prints = entries.iter().map(|(k, v)| (k.fingerprint(), v.fingerprint()));
+                MValue::TypedMap(match prints.next() {
+                    Some(first) if prints.all(|p| p == first) => vec![first],
+                    _ => Vec::new(),
+                })
+            }
+            MValue::Decimal { .. } => MValue::Decimal { scale: 0, unscaled: Vec::new() },
+            MValue::Varint(_) => MValue::Varint(Vec::new()),
+            MValue::TextValidated(_) => MValue::TextValidated(String::new()),
         }
     }
 
@@ -168,6 +255,9 @@ impl MValue {
             MValue::Array(_, _) => TypeTag::Array,
             MValue::Set(_) => TypeTag::Set,
             MValue::TypedMap(_) => TypeTag::TypedMap,
+            MValue::Decimal { .. } => TypeTag::Decimal,
+            MValue::Varint(_) => TypeTag::Varint,
+            MValue::TextValidated(_) => TypeTag::TextValidated,
         }
     }
 }
@@ -175,7 +265,7 @@ impl MValue {
 impl fmt::Display for MValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s) => {
+            MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s) => {
                 write!(f, "'{}'", s)
             }
             MValue::Int(v) => write!(f, "{}", v),
@@ -238,6 +328,8 @@ impl fmt::Display for MValue {
                 }
                 write!(f, "}}")
             }
+            MValue::Decimal { scale, unscaled } => write!(f, "{}", decimal_digits(*scale, unscaled)),
+            MValue::Varint(v) => write!(f, "{}", integer_digits(v)),
         }
     }
 }
@@ -388,7 +480,7 @@ fn write_tagged_value(w: &mut impl Write, value: &MValue) -> io::Result<()> {
 
 fn write_value(w: &mut impl Write, value: &MValue) -> io::Result<()> {
     match value {
-        MValue::Text(s) | MValue::EnumStr(s) | MValue::Ascii(s)
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::EnumStr(s) | MValue::Ascii(s)
         | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => {
             let bytes = s.as_bytes();
             w.write_u32::<LittleEndian>(bytes.len() as u32)?;
@@ -452,6 +544,15 @@ fn write_value(w: &mut impl Write, value: &MValue) -> io::Result<()> {
                 write_tagged_value(w, v)?;
             }
         }
+        MValue::Decimal { scale, unscaled } => {
+            w.write_i32::<LittleEndian>(*scale)?;
+            w.write_u32::<LittleEndian>(unscaled.len() as u32)?;
+            w.write_all(unscaled)?;
+        }
+        MValue::Varint(v) => {
+            w.write_u32::<LittleEndian>(v.len() as u32)?;
+            w.write_all(v)?;
+        }
     }
     Ok(())
 }
@@ -496,22 +597,22 @@ fn read_value(r: &mut Cursor<&[u8]>, tag: TypeTag) -> io::Result<MValue> {
             let node = MNode::from_bytes(&payload)?;
             Ok(MValue::Map(node))
         }
-        TypeTag::TextValidated => Ok(MValue::Text(read_len_prefixed_string(r)?)),
+        TypeTag::TextValidated => Ok(MValue::TextValidated(read_len_prefixed_string(r)?)),
         TypeTag::Ascii => Ok(MValue::Ascii(read_len_prefixed_string(r)?)),
         TypeTag::Int32 => Ok(MValue::Int32(r.read_i32::<LittleEndian>()?)),
         TypeTag::Short => Ok(MValue::Short(r.read_i16::<LittleEndian>()?)),
         TypeTag::Decimal => {
-            let _scale = r.read_i32::<LittleEndian>()?;
+            let scale = r.read_i32::<LittleEndian>()?;
             let len = r.read_u32::<LittleEndian>()? as usize;
-            let mut buf = vec![0u8; len];
-            r.read_exact(&mut buf)?;
-            Ok(MValue::Bytes(buf))
+            let mut unscaled = vec![0u8; len];
+            r.read_exact(&mut unscaled)?;
+            Ok(MValue::Decimal { scale, unscaled })
         }
         TypeTag::Varint => {
             let len = r.read_u32::<LittleEndian>()? as usize;
             let mut buf = vec![0u8; len];
             r.read_exact(&mut buf)?;
-            Ok(MValue::Bytes(buf))
+            Ok(MValue::Varint(buf))
         }
         TypeTag::Float32 => Ok(MValue::Float32(r.read_f32::<LittleEndian>()?)),
         TypeTag::Half => Ok(MValue::Half(r.read_u16::<LittleEndian>()?)),
@@ -579,6 +680,88 @@ fn read_len_prefixed_string(r: &mut Cursor<&[u8]>) -> io::Result<String> {
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// A big-endian two's-complement integer of any width, in decimal.
+///
+/// The value of a [`MValue::Varint`], and the unscaled digits of a
+/// [`MValue::Decimal`]. No bytes is zero.
+///
+/// ```
+/// use veks_anode::mnode::integer_digits;
+/// assert_eq!(integer_digits(&[]), "0");
+/// assert_eq!(integer_digits(&[0x01, 0x00]), "256");
+/// assert_eq!(integer_digits(&[0xff]), "-1");
+/// assert_eq!(integer_digits(&[0x80, 0x00]), "-32768");
+/// assert_eq!(integer_digits(&[0x00, 0xff]), "255");
+/// ```
+pub fn integer_digits(bytes: &[u8]) -> String {
+    let negative = bytes.first().is_some_and(|b| b & 0x80 != 0);
+    // The magnitude: for a negative value, the two's complement.
+    let mut magnitude: Vec<u8> = bytes.to_vec();
+    if negative {
+        let mut carry = true;
+        for byte in magnitude.iter_mut().rev() {
+            let (inverted, overflow) = (!*byte).overflowing_add(carry as u8);
+            *byte = inverted;
+            carry = overflow;
+        }
+    }
+    // Repeated division of the base-256 magnitude by ten.
+    let mut digits: Vec<u8> = Vec::new();
+    let mut start = 0;
+    while start < magnitude.len() {
+        let mut remainder = 0u32;
+        for byte in magnitude[start..].iter_mut() {
+            let current = (remainder << 8) | *byte as u32;
+            *byte = (current / 10) as u8;
+            remainder = current % 10;
+        }
+        digits.push(b'0' + remainder as u8);
+        while start < magnitude.len() && magnitude[start] == 0 {
+            start += 1;
+        }
+    }
+    if digits.is_empty() {
+        digits.push(b'0');
+    }
+    let mut out = String::with_capacity(digits.len() + 1);
+    if negative {
+        out.push('-');
+    }
+    out.extend(digits.iter().rev().map(|d| *d as char));
+    out
+}
+
+/// A decimal — unscaled big-endian two's-complement digits times ten
+/// to the minus `scale` — written out in full, without an exponent.
+///
+/// ```
+/// use veks_anode::mnode::decimal_digits;
+/// assert_eq!(decimal_digits(2, &[0x30, 0x39]), "123.45");
+/// assert_eq!(decimal_digits(3, &[0xfb]), "-0.005");
+/// assert_eq!(decimal_digits(0, &[0x07]), "7");
+/// assert_eq!(decimal_digits(-2, &[0x07]), "700");
+/// ```
+pub fn decimal_digits(scale: i32, unscaled: &[u8]) -> String {
+    let digits = integer_digits(unscaled);
+    let (sign, digits) = match digits.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", digits.as_str()),
+    };
+    if scale <= 0 {
+        if digits == "0" {
+            return "0".into();
+        }
+        return format!("{sign}{digits}{}", "0".repeat(scale.unsigned_abs() as usize));
+    }
+    let scale = scale as usize;
+    if digits.len() > scale {
+        let (whole, fraction) = digits.split_at(digits.len() - scale);
+        format!("{sign}{whole}.{fraction}")
+    } else {
+        format!("{sign}0.{}{digits}", "0".repeat(scale - digits.len()))
+    }
+}
+
 /// Hex-encode a byte slice to a lowercase hex string.
 pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
@@ -597,6 +780,32 @@ pub fn format_uuid(bytes: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Decimal and arbitrary-precision integer are value kinds of their
+    /// own: they survive a round trip with their tag, scale and digits,
+    /// and print as the number they are.
+    #[test]
+    fn decimal_and_varint_round_trip_as_themselves() {
+        let mut node = MNode::new();
+        node.insert("price".into(), MValue::Decimal { scale: 2, unscaled: vec![0x30, 0x39] });
+        node.insert("debt".into(), MValue::Decimal { scale: 3, unscaled: vec![0xfb] });
+        node.insert("big".into(), MValue::Varint(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+        let back = MNode::from_bytes(&node.to_bytes()).unwrap();
+        assert_eq!(back, node);
+        assert_eq!(back.fields["price"].tag(), TypeTag::Decimal);
+        assert_eq!(back.fields["big"].tag(), TypeTag::Varint);
+        assert_eq!(back.fields["price"].to_string(), "123.45");
+        assert_eq!(back.fields["debt"].to_string(), "-0.005");
+        assert_eq!(back.fields["big"].to_string(), "18446744073709551616");
+        assert_eq!(
+            back.fields["price"].fingerprint(),
+            MValue::Decimal { scale: 0, unscaled: vec![] },
+        );
+        let cql = crate::mnode::vernacular::to_cql_schema(&back);
+        assert!(cql.contains("price decimal") && cql.contains("big varint"), "{cql}");
+        let sql = crate::mnode::vernacular::to_sql(&back);
+        assert!(sql.contains("123.45") && sql.contains("18446744073709551616"), "{sql}");
+    }
+
     use super::*;
 
     #[test]

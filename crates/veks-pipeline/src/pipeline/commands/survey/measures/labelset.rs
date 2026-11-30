@@ -69,7 +69,7 @@ impl LabelsetHeavyHittersMeasure {
 impl Measure for LabelsetHeavyHittersMeasure {
     fn observe(&mut self, value: &MValue, _ctx: &MeasureCtx) {
         let text: &str = match value {
-            MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s) => s.as_str(),
+            MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s) => s.as_str(),
             _ => return,
         };
         // Defensive re-check: in steady state the orchestrator only

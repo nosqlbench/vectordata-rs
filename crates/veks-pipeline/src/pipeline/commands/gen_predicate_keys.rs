@@ -172,6 +172,7 @@ fn cmp_eq(v: &MValue, c: &Comparand) -> bool {
 
         (MValue::Text(a), Comparand::Text(b)) => a == b,
         (MValue::Ascii(a), Comparand::Text(b)) => a == b,
+        (MValue::TextValidated(a), Comparand::Text(b)) => a == b,
         (MValue::EnumStr(a), Comparand::Text(b)) => a == b,
 
         (MValue::Bytes(a), Comparand::Bytes(b)) => a == b,
@@ -200,6 +201,7 @@ fn cmp_ord(v: &MValue, c: &Comparand) -> Option<std::cmp::Ordering> {
 
         (MValue::Text(a), Comparand::Text(b)) => Some(a.cmp(b)),
         (MValue::Ascii(a), Comparand::Text(b)) => Some(a.cmp(b)),
+        (MValue::TextValidated(a), Comparand::Text(b)) => Some(a.cmp(b)),
         (MValue::EnumStr(a), Comparand::Text(b)) => Some(a.cmp(b)),
 
         _ => None,

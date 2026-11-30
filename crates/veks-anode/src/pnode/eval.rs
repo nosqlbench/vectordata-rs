@@ -95,6 +95,7 @@ fn compare_eq(mv: &MValue, c: &Comparand) -> bool {
         // Text types vs Text comparand
         (MValue::Text(a), Comparand::Text(b))
         | (MValue::Ascii(a), Comparand::Text(b))
+        | (MValue::TextValidated(a), Comparand::Text(b))
         | (MValue::EnumStr(a), Comparand::Text(b)) => a == b,
 
         // Int types vs Int comparand
@@ -132,6 +133,7 @@ fn compare_matches(mv: &MValue, c: &Comparand) -> bool {
         // matches (matches SQL's `LIKE '%%'`).
         (MValue::Text(a), Comparand::Text(b))
         | (MValue::Ascii(a), Comparand::Text(b))
+        | (MValue::TextValidated(a), Comparand::Text(b))
         | (MValue::EnumStr(a), Comparand::Text(b)) => byte_contains(a.as_bytes(), b.as_bytes()),
         // Bytes ⊃ Bytes pattern — lets MATCHES target binary
         // fields without a string round-trip.
@@ -154,6 +156,7 @@ fn compare_ord(mv: &MValue, c: &Comparand) -> Option<std::cmp::Ordering> {
         // Text types vs Text comparand
         (MValue::Text(a), Comparand::Text(b))
         | (MValue::Ascii(a), Comparand::Text(b))
+        | (MValue::TextValidated(a), Comparand::Text(b))
         | (MValue::EnumStr(a), Comparand::Text(b)) => Some(a.as_str().cmp(b.as_str())),
 
         // Int types vs Int comparand

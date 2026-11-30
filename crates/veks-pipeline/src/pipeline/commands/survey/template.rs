@@ -188,7 +188,7 @@ impl ExplorationProbe {
 
     fn update_strlen(&mut self, value: &MValue) {
         let s: Option<&str> = match value {
-            MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s)
+            MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s)
             | MValue::Date(s) | MValue::Time(s) | MValue::DateTime(s) => Some(s.as_str()),
             _ => None,
         };

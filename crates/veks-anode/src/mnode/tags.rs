@@ -45,10 +45,10 @@ pub enum TypeTag {
     /// 16-bit signed integer, little-endian.
     Short = 13,
     /// Arbitrary-precision decimal: `i32` LE scale, `u32` LE length, then
-    /// the unscaled-value bytes. Decodes to raw bytes; the scale is discarded.
+    /// the unscaled-value bytes (big-endian two's complement).
     Decimal = 14,
-    /// Arbitrary-precision integer: `u32` LE length, then its bytes.
-    /// Decodes to raw bytes.
+    /// Arbitrary-precision integer: `u32` LE length, then its bytes
+    /// (big-endian two's complement).
     Varint = 15,
     /// 32-bit IEEE 754 float, little-endian.
     Float32 = 16,
@@ -118,6 +118,31 @@ impl TypeTag {
         }
     }
 
+    /// Every tag, in discriminant order.
+    pub const ALL: [TypeTag; 29] = [
+        Self::Text, Self::Int, Self::Float, Self::Bool, Self::Bytes, Self::Null,
+        Self::EnumStr, Self::EnumOrd, Self::List, Self::Map, Self::TextValidated,
+        Self::Ascii, Self::Int32, Self::Short, Self::Decimal, Self::Varint,
+        Self::Float32, Self::Half, Self::Millis, Self::Nanos, Self::Date, Self::Time,
+        Self::DateTime, Self::UuidV1, Self::UuidV7, Self::Ulid, Self::Array, Self::Set,
+        Self::TypedMap,
+    ];
+
+    /// The tag a [`name`](Self::name) spells, or `None` for a name no
+    /// tag has. The inverse of `name`, for a schema that records types
+    /// by name.
+    ///
+    /// ```
+    /// use veks_anode::mnode::TypeTag;
+    /// for tag in TypeTag::ALL {
+    ///     assert_eq!(TypeTag::from_name(tag.name()), Some(tag));
+    /// }
+    /// assert_eq!(TypeTag::from_name("bigint"), None);
+    /// ```
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+
     /// Human-readable name for this type tag
     pub fn name(self) -> &'static str {
         match self {
@@ -170,6 +195,16 @@ mod tests {
             let tag = TypeTag::from_u8(i).unwrap_or_else(|| panic!("tag {} should be valid", i));
             assert_eq!(tag as u8, i);
         }
+    }
+
+    /// `ALL` is every tag exactly once, in discriminant order — the
+    /// list a caller iterates instead of keeping its own.
+    #[test]
+    fn all_lists_every_tag_in_order() {
+        for (i, tag) in TypeTag::ALL.into_iter().enumerate() {
+            assert_eq!(tag as u8, i as u8);
+        }
+        assert!(TypeTag::from_u8(TypeTag::ALL.len() as u8).is_none());
     }
 
     #[test]

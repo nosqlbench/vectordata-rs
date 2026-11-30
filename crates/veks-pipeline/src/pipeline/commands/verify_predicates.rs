@@ -472,7 +472,7 @@ fn sql_affinity(v: Option<&vectordata::formats::mnode::MValue>) -> &'static str 
     match v {
         Some(MValue::Int(_) | MValue::Int32(_) | MValue::Short(_) | MValue::Bool(_) | MValue::EnumOrd(_)) => "INTEGER",
         Some(MValue::Float(_) | MValue::Float32(_)) => "REAL",
-        Some(MValue::Text(_) | MValue::Ascii(_) | MValue::EnumStr(_)) => "TEXT",
+        Some(MValue::Text(_) | MValue::TextValidated(_) | MValue::Ascii(_) | MValue::EnumStr(_)) => "TEXT",
         _ => "NUMERIC",
     }
 }
@@ -481,7 +481,7 @@ fn sql_affinity(v: Option<&vectordata::formats::mnode::MValue>) -> &'static str 
 fn mvalue_to_sql(v: &vectordata::formats::mnode::MValue) -> Box<dyn rusqlite::types::ToSql> {
     use vectordata::formats::mnode::MValue;
     match v {
-        MValue::Text(s) | MValue::Ascii(s) | MValue::EnumStr(s) => Box::new(s.clone()),
+        MValue::Text(s) | MValue::TextValidated(s) | MValue::Ascii(s) | MValue::EnumStr(s) => Box::new(s.clone()),
         MValue::Int(i) => Box::new(*i),
         MValue::Int32(i) => Box::new(*i as i64),
         MValue::Short(i) => Box::new(*i as i64),
