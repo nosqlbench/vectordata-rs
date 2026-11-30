@@ -55,6 +55,15 @@
   RecordCodec>` and `&C` now implement `RecordCodec`, so
   `facet.decode(codec_by_name("cql")?)` works as `facet.decode(Text(..))`
   does. Before, a by-name codec could only be called on bytes by hand.
+- **A predicated test fixture, shipped with vectordata.** The
+  `fixtures` feature embeds a small pipeline-built dataset — 190 base
+  vectors, 10 queries, metadata with a layout, a mixed and a uniform
+  predicate set with strata, admitted rows, and all three ground truths
+  with full, short and empty rows — and
+  `vectordata::fixtures::predicated(dir)` writes it out for a test to
+  open. It is the dataset the pipeline's end-to-end test builds and
+  verifies; `VEKS_REGENERATE_FIXTURE=1 cargo test -p veks --test
+  e2e_topic_predicates` rewrites it.
 - **Ground truth read as what it means.** `vectordata::ground_truth`
   states the definition of a ground-truth row once — a row's neighbors
   are its entries before the first negative one, the rest of it is

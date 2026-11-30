@@ -937,6 +937,14 @@ pass.
   byte layouts inline (hidden lines), since a doctest cannot reach
   `tests/support`. veks-io's tests keep their own small writers; its
   crate must not depend on vectordata's test tree.
+  **One deliberate exception, for other crates' tests (2026-11-30):**
+  vectordata's `fixtures` feature ships a small predicated dataset,
+  checked in under `crates/vectordata/fixtures/predicated/`, that a
+  downstream crate materialises with `vectordata::fixtures::predicated`.
+  It is not hand-written: `crates/veks/tests/e2e_topic_predicates.rs`
+  builds it through the pipeline and rewrites it under
+  `VEKS_REGENERATE_FIXTURE=1`, and vectordata's own tests still build
+  their files through the writers above.
 - **Stateless, local, under `target/test-tmp`.** `tempfile::tempdir()`
   everywhere; no test needs the network; the HTTP cases reuse
   `tests/support/testserver.rs` and are limited to the two paths that

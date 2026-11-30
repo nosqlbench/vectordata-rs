@@ -75,6 +75,11 @@ signal-hook = { version = "0.3", optional = true }
 
 [features]
 default = ["cli", "explore"]
+# Embeds the predicated test fixture (`vectordata::fixtures`): a small
+# pipeline-built dataset a test writes to a directory and opens. For a
+# dependent's dev-dependencies; about half a megabyte, and not part of
+# a default build.
+fixtures = []
 # Enables the `vectordata` binary. Library users who don't need the
 # binary can disable this with `default-features = false`.
 cli = ["dep:veks-completion", "dep:veks-completion-derive"]
@@ -100,6 +105,9 @@ required-features = ["cli"]
 path = "src/bin/vectordata.rs"
 
 [dev-dependencies]
+# This crate's own tests read the fixture it ships, through the same
+# accessor a dependent uses.
+vectordata = { path = ".", features = ["fixtures"] }
 # Test-only: every request this crate makes goes through veks-transport
 # (docs/design/srd-crate-boundaries.md CB-1); the tests probe servers
 # with reqwest directly. Its note from when it was a dependency:

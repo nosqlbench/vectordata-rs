@@ -489,6 +489,92 @@ fn e2e_topic_stratified_predicates() {
         assert_eq!(r.total_records() as usize, QUERIES, "one results record per query");
     }
 
+    // What a consumer reads, on what the pipeline built: every profile
+    // passes vectordata's own verification with every admitted row
+    // read, and the readers a measurement runs through agree with the
+    // files — the layout and its nullability, the predicate forms and
+    // its strata, the ground truths' live depths, coverage, and the
+    // admitted rows.
+    {
+        use vectordata::binding::{Binder, Layout, LayoutSource, Nullability};
+        use vectordata::predicate_forms::FormCensus;
+        use vectordata::ground_truth::{AdmittedRows, GroundTruth, TruthKind};
+        use vectordata::verify::{Check, FilteredRows, VerifyOptions};
+        use vectordata::NoProgress;
+
+        let group = vectordata::TestDataGroup::load(dataset.to_str().unwrap()).unwrap();
+        let options = VerifyOptions { skip_absent: true, filtered_rows: FilteredRows::Every, ..Default::default() };
+        for name in ["default", "100-mixed", "100-uniform-2-1e-1"] {
+            let view = group.profile(name).unwrap_or_else(|| panic!("profile {name}"));
+            let report = view.verify_report(&options, &mut NoProgress);
+            assert!(report.passed(), "profile {name}: {:?}", report.failures);
+            assert!(report.checked.contains(&Check::V10FilteredCoherence), "profile {name} holds filtered truths");
+
+            // The layout comes from the facet the pipeline derived, and
+            // states which fields are never null.
+            let layout = Layout::resolve(&*view).unwrap();
+            assert_eq!(layout.source(), LayoutSource::LayoutFacet, "profile {name}");
+            assert!(layout.unproven().is_empty(), "profile {name}: {:?}", layout.unproven());
+            assert!(!layout.nullability().contains(&Nullability::Unknown), "profile {name}");
+
+            // Every predicate has a form its comparands bind into.
+            let predicates = view.open_facet_records("metadata_predicates").unwrap();
+            let census = FormCensus::of_facet(&predicates, &mut NoProgress).unwrap();
+            assert_eq!(census.count() as usize, QUERIES);
+            let binders: Vec<_> = census
+                .forms()
+                .iter()
+                .map(|f| f.binder(&layout).unwrap_or_else(|e| panic!("profile {name} form {}: {e}", f.form())))
+                .collect();
+            let strata = census.strata().unwrap_or_else(|| panic!("profile {name} publishes strata"));
+            assert!(!strata.families().is_empty() && !strata.bands().is_empty());
+            for query in 0..QUERIES as u64 {
+                let binder = &binders[census.form_at(query).unwrap()];
+                let mut bound = 0usize;
+                binder
+                    .bind_each(&predicates.record_bytes(query).unwrap(), |_, comparands| bound += comparands.len())
+                    .unwrap();
+                assert_eq!(bound, binder.conditions().iter().map(|c| c.arity).sum::<usize>());
+                assert!(strata.family_at(query).is_some());
+            }
+
+            // The ground truths, read as live neighbors, against the
+            // rows each predicate admits.
+            let pre = GroundTruth::open(&*view, TruthKind::Prefiltered).unwrap();
+            let post = GroundTruth::open(&*view, TruthKind::Postfiltered).unwrap();
+            let unfiltered = GroundTruth::open(&*view, TruthKind::Unfiltered).unwrap();
+            let admitted = AdmittedRows::open(&*view).unwrap();
+            assert_eq!((pre.queries(), post.queries(), admitted.queries()), (QUERIES, QUERIES, QUERIES));
+            let mut live = 0u64;
+            for query in 0..QUERIES {
+                let set = admitted.get(query).unwrap();
+                assert_eq!(admitted.count_at(query).unwrap(), set.len());
+                let f = pre.neighbors(query).unwrap();
+                assert_eq!(f.len(), pre.width().min(set.len()), "profile {name} query {query}: depth");
+                assert!(f.iter().all(|n| set.contains(*n)), "profile {name} query {query}: containment");
+                let expected: Vec<u64> =
+                    unfiltered.neighbors(query).unwrap().into_iter().filter(|n| set.contains(*n)).collect();
+                assert_eq!(post.neighbors(query).unwrap(), expected, "profile {name} query {query}: postfiltered");
+                live += f.len() as u64;
+            }
+            let coverage = pre.coverage(pre.width(), &mut NoProgress).unwrap();
+            assert_eq!((coverage.rows, coverage.live), (QUERIES as u64, live), "profile {name}");
+            assert!(coverage.ceiling() > 0.0 && coverage.ceiling() <= 1.0);
+
+            // A record binds through the layout, field for field.
+            let content = view.open_facet_records("metadata_content").unwrap();
+            let mut fields = 0usize;
+            Binder::all(&layout).bind_each(&content.record_bytes(0).unwrap(), |_, _| fields += 1).unwrap();
+            assert_eq!(fields, layout.names().len());
+        }
+        // The uniform set's one form has the key its profile publishes.
+        let view = group.profile("100-uniform-2-1e-1").unwrap();
+        let census =
+            FormCensus::of_facet(&view.open_facet_records("metadata_predicates").unwrap(), &mut NoProgress).unwrap();
+        assert_eq!(census.forms().iter().map(|f| f.key()).collect::<Vec<_>>(), [Some("topic_l1.eq_year.range")]);
+        assert_eq!(census.strata().unwrap().families(), ["uniform"]);
+    }
+
     // The strata verification passed with the labels re-derived.
     let report: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(dataset.join(".cache/verify_predicate_strata.json")).unwrap(),
@@ -529,4 +615,60 @@ fn e2e_topic_stratified_predicates() {
     let docs = std::fs::read_to_string(dataset.join("docs/dataset.md")).unwrap();
     assert!(docs.contains("## License and Attribution"), "{docs}");
     assert!(docs.contains("[`LICENSE.md`](../LICENSE.md)"), "{docs}");
+
+    // **No published file says where the dataset was built.** A slab's
+    // schema record and the survey report embedded in a predicate slab
+    // name their source; they name it relative to the dataset, never
+    // by the builder's directory. Every file a profile names is
+    // searched for the workspace's own path.
+    {
+        let config = vectordata::dataset::DatasetConfig::load(&dataset_yaml).unwrap();
+        let here = root.to_string_lossy().into_owned();
+        let mut searched = 0;
+        for profile in config.profiles.profiles.values() {
+            for view in profile.views.values() {
+                let bytes = std::fs::read(dataset.join(&view.source.path)).unwrap();
+                let leaked = bytes.windows(here.len()).any(|w| w == here.as_bytes());
+                assert!(!leaked, "{} records the build directory {here}", view.source.path);
+                searched += 1;
+            }
+        }
+        assert!(searched > 20, "every profile's facets were searched");
+    }
+
+    // This dataset is the source of the predicated fixture vectordata
+    // ships (`vectordata::fixtures`): its descriptor and every file a
+    // profile names. Asked to, the test rewrites that copy from what it
+    // just built and verified. Regenerate when a format or a facet
+    // changes:
+    //
+    //   VEKS_REGENERATE_FIXTURE=1 cargo test -p veks --test e2e_topic_predicates
+    if std::env::var_os("VEKS_REGENERATE_FIXTURE").is_some() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vectordata/fixtures/predicated");
+        let written = regenerate_fixture(&dataset, &fixture);
+        eprintln!("regenerated {} ({} files)", fixture.display(), written);
+    }
+}
+
+/// Copy the dataset's descriptor and every file a profile names into
+/// `fixture`, at the same relative paths, overwriting what is there.
+/// Returns how many files were written.
+fn regenerate_fixture(dataset: &Path, fixture: &Path) -> usize {
+    let config = vectordata::dataset::DatasetConfig::load(&dataset.join("dataset.yaml")).unwrap();
+    let mut files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    files.insert("dataset.yaml".to_string());
+    for profile in config.profiles.profiles.values() {
+        for view in profile.views.values() {
+            files.insert(view.source.path.clone());
+        }
+    }
+    for rel in &files {
+        let to = fixture.join(rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(dataset.join(rel), &to).unwrap_or_else(|e| panic!("copy {rel}: {e}"));
+    }
+    // The list the accessor embeds: one relative path per line, sorted.
+    let listing: String = files.iter().map(|f| format!("{f}\n")).collect();
+    std::fs::write(fixture.join("FILES"), listing).unwrap();
+    files.len()
 }
