@@ -6,16 +6,18 @@
 //! Verifies that a valid `.publish_url` file exists in the directory hierarchy,
 //! that it contains a well-formed URL, and that the URL's scheme maps to a
 //! supported publish transport.
+//!
+//! The binding is read with [`vectordata::push::binding`], the parser
+//! the push engine itself uses, so the schemes accepted here are exactly
+//! the ones a publish can reach: `s3://`, `https://`, `http://` and
+//! `file://`. A `file://` binding publishes to a local directory, which
+//! is also how a publish is rehearsed against a local copy of a remote.
 
 use std::path::{Path, PathBuf};
 
+pub use vectordata::push::binding::{parse_publish_url, ParsedPublishUrl, PUBLISH_FILE};
+
 use super::CheckResult;
-
-/// Name of the publish URL binding file.
-const PUBLISH_FILE: &str = ".publish_url";
-
-/// Supported publish transport schemes.
-const SUPPORTED_SCHEMES: &[&str] = &["s3"];
 
 /// Check that a valid `.publish_url` file is reachable and uses a supported transport.
 pub fn check(root: &Path, dataset_files: &[PathBuf]) -> CheckResult {
@@ -181,66 +183,6 @@ pub fn find_publish_file(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Parsed publish URL with scheme validation.
-#[derive(Debug)]
-pub struct ParsedPublishUrl {
-    /// The normalized URL (with trailing slash).
-    pub url: String,
-    /// The scheme (e.g., "s3").
-    pub scheme: String,
-}
-
-/// Parse and validate the contents of a `.publish_url` file.
-///
-/// Returns the normalized URL and validated scheme on success.
-pub fn parse_publish_url(content: &str) -> Result<ParsedPublishUrl, String> {
-    let url: String = content
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("");
-
-    let url = url.trim().to_string();
-
-    if url.is_empty() {
-        return Err("file is empty".to_string());
-    }
-
-    // Extract scheme
-    let scheme_end = url.find("://")
-        .ok_or_else(|| format!("no scheme found in URL: {}", url))?;
-    let scheme = url[..scheme_end].to_lowercase();
-
-    if !SUPPORTED_SCHEMES.contains(&scheme.as_str()) {
-        return Err(format!(
-            "unsupported transport scheme '{}' (supported: {})",
-            scheme,
-            SUPPORTED_SCHEMES.join(", "),
-        ));
-    }
-
-    // Validate scheme-specific structure
-    let after_scheme = &url[scheme_end + 3..];
-    if after_scheme.is_empty() || after_scheme == "/" {
-        return Err(format!("empty host/bucket in URL: {}", url));
-    }
-
-    let host = after_scheme.split('/').next().unwrap_or("");
-    if host.is_empty() {
-        return Err(format!("empty host/bucket in URL: {}", url));
-    }
-
-    // Normalize: ensure trailing slash
-    let normalized = if url.ends_with('/') {
-        url
-    } else {
-        format!("{}/", url)
-    };
-
-    Ok(ParsedPublishUrl { url: normalized, scheme })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,10 +220,22 @@ mod tests {
         assert!(err.contains("unsupported transport"), "{}", err);
     }
 
+    /// Every scheme the push engine has a transport for is a valid
+    /// binding here: the check and `veks publish` read the binding with
+    /// the engine's own parser, so a destination the engine can reach is
+    /// never refused one layer up.
     #[test]
-    fn test_https_unsupported() {
-        let err = parse_publish_url("https://server/path").unwrap_err();
-        assert!(err.contains("unsupported transport"), "{}", err);
+    fn test_every_push_transport_scheme_is_accepted() {
+        for scheme in vectordata::push::binding::SUPPORTED_SCHEMES {
+            let url = if *scheme == "file" {
+                "file:///srv/publish".to_string()
+            } else {
+                format!("{scheme}://host/path")
+            };
+            let parsed = parse_publish_url(&url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(&parsed.scheme, scheme);
+            assert!(parsed.url.ends_with('/'), "{} not normalized", parsed.url);
+        }
     }
 
     #[test]

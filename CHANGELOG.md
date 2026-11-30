@@ -18,6 +18,15 @@
   side are counted, not compared; `--generate` writes the missing
   `.mref` files first, at the other side's chunk size, and compares
   those too. Without `--generate` only merkle files are read.
+- **`veks publish` accepts every destination the push engine reaches.**
+  A `.publish_url` may name `s3://`, `https://`, `http://` or `file://`;
+  `veks publish` and the `publish` check refused all but `s3://`, though
+  the transfer underneath already dispatched on the scheme. They now
+  read the binding with the engine's parser
+  (`vectordata::push::binding`). With a `file://` binding,
+  `veks publish --dry-run` rehearses a publish against a local copy of
+  a remote: the same file selection, pre-flight checks and plan, with
+  no remote involved.
 - **Crate `veks-cluster`: k-means codebook trainers.** `emeans` is
   e-means — mini-batch k-means with an exponential moving average of
   each cluster's mass and position, a cosine-annealed step, a batch
@@ -115,6 +124,11 @@
 
 ### Fixes
 
+- **A dry run to a `file://` destination that does not exist no longer
+  creates it.** The local transport's reachability check created the
+  publish root, so `push --dry-run` and `publish --dry-run` left an
+  empty directory behind. The check now only reads: an absent root is
+  an empty remote, and the first write of a real push creates it.
 - **Opening a variable-length file whose last record runs past its end
   panicked** in a debug build, and gave a wrapped byte count in a
   release one. It is refused, naming the record and the file's end.

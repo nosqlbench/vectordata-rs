@@ -1225,3 +1225,82 @@ fn an_empty_vvec_is_refused() {
     }
     assert!(!remote.join("m.ivvec").exists());
 }
+
+/// Every file under `dir`, relative and sorted, with its length and
+/// modification time — what a run that writes nothing leaves equal.
+fn tree_state(dir: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, std::time::SystemTime)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let meta = std::fs::metadata(&path).unwrap();
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// **A dry run to a local destination that does not exist creates
+/// nothing.** The reachability check reads only: an absent publish root
+/// is an empty remote, and the first write of a real push is what
+/// creates it. The check used to create the directory, so a dry run
+/// left one behind.
+#[test]
+fn dry_run_to_an_absent_local_destination_creates_nothing() {
+    let src = unique("absent-src");
+    let remote = unique("absent-parent").join("not-yet-there");
+    make_dataset(&src);
+
+    let mut o = opts(&src, &remote);
+    o.dry_run = true;
+    let planned = execute(&o).expect("dry run ok");
+    assert!(planned.added >= 2 && planned.overwritten == 0 && planned.undetermined == 0, "{planned:?}");
+    assert!(!remote.exists(), "the dry run created {}", remote.display());
+
+    let pushed = execute(&opts(&src, &remote)).expect("real push ok");
+    assert_eq!(pushed.added, planned.added, "the push did what the dry run said");
+    assert!(remote.join("base.fvec").exists() && remote.join(pushlog::PUSHLOG_FILE).exists());
+}
+
+/// **Rehearsing a publish against a local copy of a remote changes
+/// neither side.** The remote here is what a publish from before the
+/// checksum files and push log left: the content, and nothing else. A
+/// dry run of the producer's publish set against it lists the remote,
+/// finds every file present, and — with no digest recorded on either
+/// side — reports each as awaiting its digest, never as new. Source and
+/// remote are the same afterwards, file for file, size and time.
+#[test]
+fn dry_run_against_a_local_copy_of_a_pre_checksum_remote_changes_nothing() {
+    let src = unique("rehearse-src");
+    let remote = unique("rehearse-remote");
+    make_dataset(&src);
+    let files: Vec<String> = tree_state(&src).into_iter().map(|(rel, _, _)| rel).collect();
+    for rel in &files {
+        let to = remote.join(rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(src.join(rel), &to).unwrap();
+    }
+    // Bound the way a producer binds a publish root: by its `.publish_url`.
+    std::fs::write(src.join(binding::PUBLISH_FILE), format!("{}\n", file_url(&remote))).unwrap();
+    let (src_before, remote_before) = (tree_state(&src), tree_state(&remote));
+
+    let mut o = opts(&src, &remote);
+    o.to = None;
+    o.files = Some(files.clone());
+    o.dry_run = true;
+    let outcome = execute(&o).expect("dry run ok");
+
+    assert_eq!(outcome.added, 0, "nothing is new: the remote lists every file: {outcome:?}");
+    assert_eq!(outcome.undetermined, files.len(), "every file awaits its digest: {outcome:?}");
+    assert_eq!((outcome.overwritten, outcome.deleted, outcome.skipped), (0, 0, 0), "{outcome:?}");
+    assert_eq!(outcome.to_hash_files, files.len(), "a real push would hash them all first");
+    assert_eq!(tree_state(&src), src_before, "the dry run wrote to the source");
+    assert_eq!(tree_state(&remote), remote_before, "the dry run wrote to the remote");
+}

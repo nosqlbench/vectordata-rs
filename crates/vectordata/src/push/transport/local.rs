@@ -81,10 +81,22 @@ impl PushTransport for LocalTransport {
         atomic_write(&dst, data)
     }
 
+    /// Reads only: a publish root that is absent is an empty remote, and
+    /// the first write creates it. Creating it here would make a dry run
+    /// leave a directory behind.
     fn preflight(&self) -> Result<(), PushError> {
-        std::fs::create_dir_all(&self.root).map_err(|e| {
-            PushError::Other(format!("cannot create publish root {}: {e}", self.root.display()))
-        })
+        match std::fs::metadata(&self.root) {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(PushError::Other(format!(
+                "publish root {} exists and is not a directory",
+                self.root.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(PushError::Other(format!(
+                "cannot reach publish root {}: {e}",
+                self.root.display()
+            ))),
+        }
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, PushError> {

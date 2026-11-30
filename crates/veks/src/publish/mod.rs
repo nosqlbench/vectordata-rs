@@ -10,6 +10,13 @@
 //! hierarchy from the publish root, with per-directory `SHA256SUMS`, a
 //! single `pushlog.jsonl`, binding refresh, opt-in deletion, and
 //! scheme-dispatched transport (`s3://`, `https://`, `file://`).
+//!
+//! The destination is whatever the publish root's `.publish_url` names,
+//! read with the push engine's own parser. A `file://` binding publishes
+//! to a local directory, and with `--dry-run` that is how a publish is
+//! rehearsed against a local copy of a remote: the file selection, the
+//! pre-flight checks and the plan are the ones an `s3://` run makes,
+//! since only the transport that answers the plan's questions differs.
 
 use std::path::{Path, PathBuf};
 
@@ -25,7 +32,8 @@ pub struct PublishArgs {
     #[arg(short = 'y')]
     pub yes: bool,
 
-    /// Show what would be uploaded without transferring
+    /// Show what would be uploaded without transferring. Works against
+    /// any destination, including a `file://` one
     #[arg(long)]
     pub dry_run: bool,
 
@@ -87,6 +95,8 @@ pub fn run(args: PublishArgs) {
             eprintln!();
             eprintln!("Create one with:");
             eprintln!("  echo 's3://bucket-name/prefix/' > {}/.publish_url", crate::check::rel_display(&directory));
+            eprintln!("or, to publish to a local directory:");
+            eprintln!("  echo 'file:///absolute/path/' > {}/.publish_url", crate::check::rel_display(&directory));
             std::process::exit(2);
         }
     };
@@ -103,11 +113,12 @@ pub fn run(args: PublishArgs) {
             std::process::exit(2);
         }
     };
-    // The publish root is the directory containing .publish_url.
-    // The sync source should be the publish root, and the S3 destination
-    // preserves the directory hierarchy from publish root down.
+    // The publish root is the directory containing .publish_url. The
+    // source is the publish root, and the destination — whichever
+    // transport its scheme names — preserves the directory hierarchy
+    // from the publish root down.
     let publish_root = publish_file.parent().unwrap().to_path_buf();
-    let s3_url = parsed.url;
+    let destination = parsed.url;
 
     // Check for parent publish roots — warn if this publish root is interior
     // to another (the user may intend to publish from the outer root instead)
@@ -128,7 +139,7 @@ pub fn run(args: PublishArgs) {
                             println!("  {} {} → {}",
                                 crate::term::info("local:"),
                                 crate::check::rel_display(&publish_root),
-                                crate::term::info(&s3_url));
+                                crate::term::info(&destination));
                             println!("  Publishing from the {} publish root.",
                                 crate::term::bold("local"));
                             println!();
@@ -176,7 +187,7 @@ pub fn run(args: PublishArgs) {
     // Present summary and get confirmation
     println!("{}", crate::term::bold("Publish summary:"));
     println!("  Source:      {}", crate::check::rel_display(&publish_root));
-    println!("  Destination: {}", crate::term::info(&s3_url));
+    println!("  Destination: {}", crate::term::info(&destination));
     println!();
     println!("  Datasets ({}):", dataset_dirs.len());
     for ds_dir in &dataset_dirs {

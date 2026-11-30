@@ -201,13 +201,36 @@ A `.publish_url` file in any parent directory sets the publish target:
 s3://my-bucket/datasets/
 ```
 
+The URL's scheme selects the transport: `s3://`, `https://`, `http://`
+or `file://`. Blank lines and lines starting with `#` are ignored.
+
+A `file://` binding publishes to a local directory:
+
+```
+file:///srv/published/datasets/
+```
+
+### Rehearsing a publish against a local copy
+
+`veks publish --dry-run` plans against whatever the binding names, so a
+publish can be rehearsed with no remote involved: bind the publish root
+to a local directory that holds what the remote holds, and run the dry
+run. The file selection, the pre-flight checks and the plan are the
+ones a run against the remote makes; only the transport differs. The
+plan reads the destination's `.publish_url` and `pushlog.jsonl`, one
+listing of the publish root, and each directory's `SHA256SUMS`, so the
+local copy stands in for the remote exactly when it holds the same
+objects, bookkeeping files included. A dry run writes nothing to the
+source or the destination, and does not create a destination directory
+that is absent.
+
 ### Publish workflow
 
 ```bash
 # Preflight check — verifies everything is ready
 veks check
 
-# Publish to the configured S3 destination
+# Publish to the destination the .publish_url names
 veks publish
 ```
 
@@ -278,7 +301,11 @@ protect_settings: true
 
 Other `settings.yaml` keys: `offline` (`config set offline`),
 `update_check` (`config set update_check`), `palette` and `curve`
-(`config set palette|curve`), `disabled_catalogs` (`config catalog
+(`config set palette|curve`), `pc_method` and `pc_clusters` (`config
+set pc_method|pc_clusters`: how the explorer computes principal
+components, `power` or `emeans`, and the clusters `emeans` trains;
+`explore --pc-method` and `--pc-clusters` override them),
+`disabled_catalogs` (`config catalog
 disable|enable`, §3.1), and the TLS-trust lists `trusted_ca_certs` and
 `trust_self_signed` (which `config catalog add --trust-self-signed`
 adds to).
