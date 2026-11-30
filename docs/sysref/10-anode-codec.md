@@ -77,6 +77,7 @@ Summary:
 | `cql-schema` | CQL DDL | — | no |
 | `cddl-value` | CDDL with values | — | no |
 | `display` | compact debug | compact debug | no |
+| `shape` | fields as `name.type` joined by `_` | the shape key (`citation_percentile.range_topic_l3.eq`) | no |
 
 ### Type inference during parsing
 
@@ -193,11 +194,109 @@ veks analyze explain-predicates --ordinal 42 --vernacular sql
 
 ---
 
-## 10.7 Extending: Adding a New Vernacular
+## 10.7 A renderer of your own
 
-1. Add variant to `Vernacular` enum in `anode_vernacular.rs`
-2. Add string mapping in `Vernacular::from_str`
+The packaged vernaculars are one implementation of Stage 2, not the
+whole of it. The contract is `RecordCodec`
+(`vectordata::records`, defined in `veks_apicore::records`): a value
+that turns a record's bytes into an output of its own choosing, and may
+refuse. `Text(vernacular)` is the implementation for the packaged
+vernaculars. A dialect this crate does not know is one more:
+
+```rust
+/// A predicate as a conjunction with one `?` per comparand.
+struct Parameterised;
+
+impl RecordCodec for Parameterised {
+    type Out = String;
+    fn decode(&self, bytes: &[u8]) -> Result<String, RecordError> {
+        match anode::decode(bytes).map_err(RecordError::Decode)? {   // Stage 1: the node
+            ANode::PNode(p) => clause(&p),                           // Stage 2: yours
+            ANode::MNode(m) => Ok(vec!["?"; m.fields.len()].join(", ")),
+        }
+    }
+}
+```
+
+- **Stage 1 is not the renderer's work.** It asks for the node and
+  never restates the wire format.
+- **`Out` is the codec's.** Text, for a vernacular a person reads;
+  whatever a caller needs, for one a program reads.
+- **A codec may refuse.** A dialect that cannot express a node returns
+  an error naming what it could not say.
+- **A codec is a value**, applied with `facet.decode(codec)`: the
+  adopter's and the packaged ones go through one read path.
+
+Packaged renderers are reachable **by name** —
+`records::codec_by_name("cql")`, which is `Vernacular::parse` behind
+the same trait — so a setting, a workload or a downstream system that
+names no Rust type selects one. A system that wants its own renderers
+reachable by name beside them keeps that table itself; the names here
+are the packaged ones.
+
+## 10.8 Statements with parameters
+
+A prepared statement is two things:
+
+| | From |
+|---|---|
+| the statement's **text**, with a marker per value | a **template** |
+| the **values** for those markers, typed as their fields | the binding codec (Stage 1) |
+
+**The template is `PredicateTemplate`** (`veks_anode::pnode::template`):
+a predicate tree in which each comparand is a slot, pinned to a literal
+or open. It is the one representation of a predicate without its
+values. Generation writes one and fills it from a survey
+(`"(age >= ? AND name MATCHES ?)"`); a published predicate set records
+its template in its schema sidecar; and a predicate's *form* is a
+template with every slot open and, for a flat conjunction, its
+conditions in canonical order.
+`PredicateTemplate::of(&pnode)` opens every slot of a predicate,
+`fill` closes them, and `Display` / `parse_template` are its text form
+— the display grammar with `?` for an open slot.
+
+The text is the same for every predicate of one form and for every
+record of one layout, so it is rendered once, before any query:
+
+- `FormCensus::of_facet(..).forms()[i].template()` — a form as a
+  template. A dialect with markers of its own walks it and writes its
+  marker where a slot is open; what it cannot express, it refuses there.
+- `anode::encode(&layout.exemplar())` — the layout record, every field
+  at its type's default value, for a rendering codec (§10.7) to write a
+  column list or a values tuple from.
+
+The values come per record, as the record holds them, in the order the
+template's slots are written:
+
+```rust
+let census = FormCensus::of_facet(&predicates, &mut progress)?;
+
+// Once per form: its text, and its binder — the conditions typed as
+// their fields. A form the dialect cannot say, or that cannot be bound,
+// is refused here with form.count() predicates behind it.
+let texts: Vec<_> = census.forms().iter().map(|f| my_dialect(f.template())).collect();
+let binders: Vec<_> = census.forms().iter().map(|f| f.binder(&layout)).collect();
+
+// Per query: the form's index and the predicate's comparands, each
+// beside the condition (and bind type) it belongs to. Never new text.
+let form = census.form_at(query).unwrap();
+binders[form].bind_each(&predicates.record_bytes(query)?, |condition, comparands| { /* bind */ })?;
+
+// A record: the tuple once, the fields per row.
+let tuple = my_codec.decode(&anode::encode(&layout.exemplar()))?;
+binder.bind_each(&content.record_bytes(ordinal)?, |slot, field| { /* bind */ })?;
+```
+
+`crates/vectordata/tests/rendering_stage.rs` is this, run against the
+shipped fixture with an adopter-written dialect.
+
+## 10.9 Extending: Adding a Packaged Vernacular
+
+1. Add variant to `Vernacular` enum in `anode_vernacular.rs`, and to
+   `Vernacular::ALL`
+2. Add its name in `Vernacular::name` and `Vernacular::parse`
 3. Add MNode rendering in `render_mnode()` match arm
 4. Add PNode rendering in `render_pnode()` match arm
 5. Add parsing in `parse()` if the format is bidirectional
-6. Add tests — the format is automatically available in `slab inspect`
+6. Add tests — the format is automatically available by name
+   (`records::codec_by_name`) and in `slab inspect`

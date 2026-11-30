@@ -297,7 +297,9 @@ A uniform set may include predicates that act as no-ops to hold the
 form constant; they still take the form, and the class still holds. The
 tag is a plan like every tag (PS-11): the generator writes the class it
 was asked for. Verification then holds the facet to it: `veks check`
-runs the form census of `analyze predicate-forms` over the facet and
+runs the form census of `analyze predicate-forms` (which is the
+library's, `vectordata::predicate_forms::FormCensus`, since 2026-11-30)
+over the facet and
 refuses `uniform-<n>` when the facet holds more than one form or its
 form has other than `n` parts, and refuses `mixed` when it holds
 exactly one — a set that is uniform in fact must say so, because a

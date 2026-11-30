@@ -2542,7 +2542,8 @@ fn a_precached_remote_slab_facet_reads_as_cql_and_as_a_struct() {
 // twin in `record_binding.rs`; what is remote-specific is the last one
 // in each — that none of it required the file.
 
-use vectordata::binding::{BindType, Binder, FORMS_NAMESPACE, Layout, PredicateBinder, forms_of};
+use vectordata::binding::{BindType, Binder, FORMS_NAMESPACE, Layout, forms_of};
+use vectordata::predicate_forms::FormCensus;
 use vectordata::formats::pnode::{Comparand, FieldRef, OpType, PNode, PredicateNode};
 
 /// As [`write_remote_metadata_slab`], plus a `forms` namespace — the
@@ -2656,12 +2657,14 @@ fn a_binder_compiles_and_binds_over_http() {
     );
 }
 
-/// A predicate template compiles against a layout discovered over HTTP,
-/// and binds each remote predicate record's comparands into its
-/// conditions — the filtered-query half of the same cycle, across two
-/// facets that are both remote.
+/// A predicate facet is censused over HTTP and its one form bound
+/// against a layout resolved over HTTP — the filtered-query half of
+/// the same cycle, across two facets that are both remote. The census
+/// reads every predicate, so it fetches the predicate facet; the
+/// metadata facet it only needs the layout of, and that stays where it
+/// is.
 #[test]
-fn a_predicate_template_binds_over_http() {
+fn a_predicate_facet_is_censused_and_bound_over_http() {
     let tmp = make_tmp();
     make_remote_predicate_dataset(tmp.path(), 2000);
     let server = TestServer::start(tmp.path()).unwrap();
@@ -2670,47 +2673,41 @@ fn a_predicate_template_binds_over_http() {
     let group = TestDataGroup::load(&server.base_url()).unwrap();
     let view = group.profile("default").unwrap();
     let meta_storage = view.open_facet_storage("metadata_content").unwrap();
-    let pred_storage = view.open_facet_storage("metadata_predicates").unwrap();
 
-    // Types come from the metadata facet, shape from a predicate.
-    let layout = Layout::discover(&view.open_facet_records("metadata_content").unwrap()).unwrap();
+    // Types come from the metadata facet, forms from the predicates.
+    let layout = Layout::resolve(&*view).unwrap();
     let preds = view.open_facet_records("metadata_predicates").unwrap();
     assert_eq!(preds.count().unwrap(), 2000);
 
-    let template = PNode::Predicate(PredicateNode {
-        field: FieldRef::Named("bucket".into()),
-        op: OpType::Eq,
-        comparands: vec![Comparand::Int(0)],
-    });
-    let binder = PredicateBinder::compile(&template, &layout).unwrap();
-    assert_eq!(binder.conditions().len(), 1);
-    assert_eq!(binder.conditions()[0].parameter, "bucket");
-    assert_eq!(binder.conditions()[0].bind_type, BindType::Int32);
+    let mut heard = Vec::new();
+    let mut sink = |_: &str, done: u64, total: u64| heard.push((done, total));
+    let census = FormCensus::of_facet(&preds, &mut sink).unwrap();
+    assert_eq!(heard.first(), Some(&(0, 2000)));
+    assert_eq!(heard.last(), Some(&(2000, 2000)));
+    assert_eq!(census.forms().len(), 1);
+    let form = &census.forms()[0];
+    assert_eq!((form.key(), form.count()), (Some("bucket.eq"), 2000));
+    let binder = form.binder(&layout).unwrap();
+    assert_eq!(binder.conditions()[0].bind_type, BindType::Int32, "the field's type, not the comparand's");
 
-    // Each remote predicate record binds one comparand into it.
+    // Each remote predicate record binds its one comparand.
     for o in [0u64, 1, 1234, 1999] {
-        let bytes = preds.record_bytes(o).unwrap();
-        let mut seen = Vec::new();
-        binder
-            .bind_each(&bytes, |cond, cs| {
-                seen.push((cond.parameter.clone(), cs.to_vec()))
-            })
-            .unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].0, "bucket");
-        assert_eq!(seen[0].1, [Comparand::Int((o % 4) as i64)], "predicate {o}");
+        assert_eq!(census.form_at(o), Some(0));
+        let mut bound = Vec::new();
+        binder.bind_each(&preds.record_bytes(o).unwrap(), |_, cs| bound.extend(cs.iter().cloned())).unwrap();
+        assert_eq!(bound, [Comparand::Int((o % 4) as i64)], "predicate {o}");
     }
 
     assert!(
-        !meta_storage.is_complete() && !pred_storage.is_complete(),
-        "compiling and binding predicates must not have pulled either facet down"
+        !meta_storage.is_complete(),
+        "censusing and binding predicates must not have pulled the metadata facet down"
     );
 }
 
 /// A metadata record is not a predicate, and a binder says so rather
 /// than binding whatever the first field happens to hold.
 #[test]
-fn a_metadata_record_is_refused_by_a_predicate_binder_over_http() {
+fn a_metadata_record_is_refused_as_a_predicate_over_http() {
     let tmp = make_tmp();
     make_remote_predicate_dataset(tmp.path(), 64);
     let server = TestServer::start(tmp.path()).unwrap();
@@ -2719,23 +2716,13 @@ fn a_metadata_record_is_refused_by_a_predicate_binder_over_http() {
     let group = TestDataGroup::load(&server.base_url()).unwrap();
     let view = group.profile("default").unwrap();
     let content = view.open_facet_records("metadata_content").unwrap();
-    let layout = Layout::discover(&content).unwrap();
+    let layout = Layout::resolve(&*view).unwrap();
+    let preds = view.open_facet_records("metadata_predicates").unwrap();
+    let census = FormCensus::of_facet(&preds, &mut vectordata::NoProgress).unwrap();
+    let binder = census.forms()[0].binder(&layout).unwrap();
 
-    let binder = PredicateBinder::compile(
-        &PNode::Predicate(PredicateNode {
-            field: FieldRef::Named("bucket".into()),
-            op: OpType::Eq,
-            comparands: vec![Comparand::Int(0)],
-        }),
-        &layout,
-    )
-    .unwrap();
-
-    let msg = binder
-        .bind_each(&content.record_bytes(0).unwrap(), |_, _| {})
-        .unwrap_err()
-        .to_string();
-    assert!(msg.contains("MNode"), "the dialect byte is the authority: {msg}");
+    let msg = binder.bind_each(&content.record_bytes(0).unwrap(), |_, _| {}).unwrap_err().to_string();
+    assert!(msg.contains("not a predicate"), "the dialect byte is the authority: {msg}");
 }
 
 /// Declared forms are read from the remote facet's `forms` namespace,

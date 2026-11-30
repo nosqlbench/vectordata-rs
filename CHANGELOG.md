@@ -18,6 +18,17 @@
   wizard and the schema sidecar's template text now use it; the two
   places that rendered a null-placeholder predicate and replaced
   `NULL` with `?` are gone.
+- **One predicate form census, in the library.**
+  `vectordata::predicate_forms::FormCensus` is the census `analyze
+  predicate-forms` reported and `veks check` held PS-23 to, moved out of
+  the pipeline: each distinct form with its rendered text (the
+  `form_shape` tag), its derived key (the `form` tag, now defined for
+  every operator), its `PredicateTemplate`, count, index needs, families
+  and selectivities; the form of each predicate by ordinal; and, where
+  the facet has a `families` namespace, each predicate's family and
+  selectivity band (`PredicateStrata`). `FormCensus::of_facet` reads a
+  facet, local or remote, and reports progress. The command, the check
+  and the generators call it; the pipeline keeps no census of its own.
 - **A layout as a record.** `Layout::exemplar()` gives the layout
   record — every field at its type's default value — for a rendering
   codec to write a column list or a values tuple from before any
@@ -59,6 +70,11 @@
   `veks_apicore::records::SharedBytes`: a record's bytes behind a
   shared owner instead of a borrow — the mapping itself when the record
   is mapped, so nothing is copied or allocated.
+- **`analyze predicate-forms` prints each form's shape key**, or why a
+  form has none.
+- `veks_apicore::metadata_schema::selectivity_decade` and `band_label`:
+  the selectivity band definition the predicate generators draw by,
+  defined beside the `families` namespace it labels.
 - **A metadata layout is resolved from what the dataset declares.**
   `vectordata::binding::Layout::resolve(view)` reads the field names and
   bind types of a profile's `metadata_content` records from the
@@ -185,6 +201,15 @@
 
 ### Changed
 
+- **Breaking: `PredicateBinder` compiles from a template and binds in
+  canonical order.** `PredicateBinder::compile` takes a
+  `PredicateTemplate` (was a sample `PNode`), and its conditions, and
+  the comparands `bind_each` hands over, are in the shape's canonical
+  order however a predicate wrote them (was written order, with a
+  predicate in another order refused). One binder therefore serves
+  every predicate of a form, and `PredicateForm::binder(layout)` gives
+  it. `PredicateBinder::template()` is what the filter's text is
+  rendered from.
 - **Reading a mapped slab record no longer allocates.** Each read
   copied the page's four-byte size header out of the mapping; it is
   now read in place.

@@ -269,6 +269,7 @@ pub mod dataset;
 pub mod formats;
 pub mod records;
 pub mod binding;
+pub mod predicate_forms;
 /// Library API. Merkle tree integrity verification for chunked data:
 /// `veks-transport`'s, re-exported at its path here.
 pub use veks_transport::merkle;

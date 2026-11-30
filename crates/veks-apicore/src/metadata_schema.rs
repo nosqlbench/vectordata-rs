@@ -58,6 +58,39 @@ pub const SURVEY_NAMESPACE: &str = "survey";
 /// precedent.
 pub const FAMILIES_NAMESPACE: &str = "families";
 
+/// The decade a selectivity belongs to: `⌊log10 s + ½⌋`, so the band
+/// `[d/√10, d·√10)` tiles the axis without gaps or overlap and its
+/// upper edge belongs to the next decade up.
+///
+/// This is the tiling the predicate generators draw by and the
+/// `families` namespace is read by; it is defined here, beside that
+/// namespace, so a producer and a consumer cannot disagree about which
+/// band a predicate is in.
+///
+/// Returns the decade exponent (`-3` for 10⁻³), or `None` for a
+/// selectivity that is zero, negative or not finite.
+///
+/// ```
+/// use veks_apicore::metadata_schema::{band_label, selectivity_decade};
+/// assert_eq!(selectivity_decade(0.001), Some(-3));
+/// assert_eq!(selectivity_decade(0.0025), Some(-3), "inside the half-decade above 1e-3");
+/// assert_eq!(selectivity_decade(0.004), Some(-2), "past it: the next decade up");
+/// assert_eq!(selectivity_decade(0.0), None);
+/// assert_eq!(band_label(-3), "1e-3");
+/// ```
+pub fn selectivity_decade(selectivity: f64) -> Option<i32> {
+    if selectivity <= 0.0 || !selectivity.is_finite() {
+        return None;
+    }
+    Some((selectivity.log10() + 0.5).floor() as i32)
+}
+
+/// The name of a selectivity band: `1e-3` for decade `-3`. The
+/// spelling profile attributes and predicate-set names already use.
+pub fn band_label(decade: i32) -> String {
+    format!("1e{decade}")
+}
+
 /// Slab namespace of a predicate facet holding, per predicate ordinal,
 /// why the predicate was *selected*: the cell it filled, the pool it
 /// was drawn from, the census source and the expected match count.

@@ -127,18 +127,9 @@ impl Family {
 /// default from the generator's record (PS-12).
 pub const DEFAULT_DECADES: &str = "1e-1..1e-7";
 
-/// The decade a selectivity belongs to: `⌊log10 s + ½⌋`, so the band
-/// `[d/√10, d·√10)` tiles the axis without gaps or overlap and its
-/// upper edge belongs to the next decade up.
-///
-/// Returns the decade exponent (for example `-3` for 10⁻³), or `None`
-/// for a selectivity that is zero, negative or not finite.
-pub fn decade_of(selectivity: f64) -> Option<i32> {
-    if selectivity <= 0.0 || !selectivity.is_finite() {
-        return None;
-    }
-    Some((selectivity.log10() + 0.5).floor() as i32)
-}
+/// The decade a selectivity belongs to. Defined beside the `families`
+/// namespace, where a consumer reads it from too.
+pub use vectordata::metadata_schema::selectivity_decade as decade_of;
 
 /// Parse `decades`: `1e-1..1e-7`, or a comma list `1e-1,1e-2`. Returns
 /// exponents, descending (coarsest first).
