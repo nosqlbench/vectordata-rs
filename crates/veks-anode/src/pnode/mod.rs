@@ -63,6 +63,8 @@ const TYPED_MARKER: u8 = 0xFF;
 pub mod eval;
 pub mod vernacular;
 pub mod from_display;
+pub mod shape;
+pub mod template;
 
 // vernacular module provides to_cddl/to_cql/to_sql — used from tests
 // from_display module is the reverse direction of PNode::Display
@@ -109,7 +111,7 @@ impl fmt::Display for ConjugateType {
 }
 
 /// Comparison operator for predicate leaf nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum OpType {
     /// Greater than (`>`).

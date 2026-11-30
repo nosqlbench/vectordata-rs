@@ -506,7 +506,7 @@ impl GenPredicatesOp {
             .or_else(|| {
                 predicates.first().and_then(|rec| {
                     let pnode = FmtPNode::from_bytes_named(rec).ok()?;
-                    Some(render_template_from_pnode(&pnode))
+                    Some(PredicateTemplate::of(&pnode).to_string())
                 })
             })
             .unwrap_or_else(|| "<empty>".to_string());
@@ -1829,38 +1829,6 @@ fn value_to_eq_predicate(field: FieldRef, key: &str) -> PNode {
     })
 }
 
-/// Render a concrete `PNode` back to its `Display`-vernacular
-/// template form by replacing every comparand with `?`. Used to
-/// reconstruct a schema-sidecar template from the first emitted
-/// predicate when no explicit proto template was supplied (i.e.
-/// the user drove generation through the flat flags).
-///
-/// The renderer reuses the existing `PNode::Display` impl on a
-/// fingerprint copy of the tree, then substitutes value tokens
-/// with `?`. This keeps the template grammar consistent with
-/// what `gen_predicates_proto::parse_template` accepts and what
-/// `veks_anode::pnode::from_display` round-trips.
-fn render_template_from_pnode(node: &PNode) -> String {
-    fn placeholder(node: &PNode) -> PNode {
-        match node {
-            PNode::Predicate(p) => PNode::Predicate(PredicateNode {
-                field: p.field.clone(),
-                op: p.op,
-                // Replace every comparand with `Null`; the
-                // textual substitution below converts that to
-                // `?`. See the wizard's `render_template` for
-                // the same trick.
-                comparands: p.comparands.iter().map(|_| Comparand::Null).collect(),
-            }),
-            PNode::Conjugate(c) => PNode::Conjugate(ConjugateNode {
-                conjugate_type: c.conjugate_type,
-                children: c.children.iter().map(placeholder).collect(),
-            }),
-        }
-    }
-    placeholder(node).to_string().replace("NULL", "?")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2810,8 +2778,8 @@ source: "{}"
         assert_eq!(schema.seed, 42);
         // The template must include at least one `?` placeholder
         // — that's the templating signature of "fill from
-        // survey", and confirms render_template_from_pnode did
-        // its substitution.
+        // survey", and confirms the template was taken from the
+        // first predicate with its slots opened.
         assert!(
             schema.template.contains('?'),
             "template should contain `?` placeholder(s), got {:?}",

@@ -28,15 +28,13 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use veks_core::formats::pnode::{
-    Comparand, ConjugateNode, ConjugateType, FieldRef, OpType, PNode, PredicateNode,
-};
+use veks_core::formats::pnode::{ConjugateType, FieldRef, OpType};
 
 use crate::pipeline::commands::survey::{
     CardinalityRegime, FieldProfile, NumberKind, SemanticType, SurveyReport,
 };
 
-use super::gen_predicates_proto::{PredicateProto, SelectivitySpec};
+use super::gen_predicates_proto::{PredicateProto, PredicateTemplate, SelectivitySpec};
 
 /// Inputs to the wizard. All paths are optional; the wizard
 /// auto-detects metadata sources in the CWD when `survey_path`
@@ -152,8 +150,7 @@ pub fn run_wizard(mut inputs: WizardInputs) -> Result<WizardOutput, String> {
     let count = prompt_count(report.source.total_records)?;
     let seed = prompt_seed()?;
 
-    let pnode_template = build_template(&leaves, conjugate);
-    let rendered = render_template(&pnode_template);
+    let rendered = build_template(&leaves, conjugate).to_string();
 
     println!();
     println!("Resulting template:");
@@ -711,44 +708,26 @@ fn prompt(label: &str, default: &str) -> Result<String, String> {
 // Template assembly
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The template the wizard's choices describe: one condition per
+/// chosen field, every comparand an open slot for generation to fill.
 fn build_template(
     leaves: &[(String, OpType)],
     conjugate: Option<ConjugateType>,
-) -> PNode {
-    let leaf_nodes: Vec<PNode> = leaves.iter().map(|(name, op)| {
-        PNode::Predicate(PredicateNode {
+) -> PredicateTemplate {
+    let mut leaf_nodes: Vec<PredicateTemplate> = leaves.iter().map(|(name, op)| {
+        PredicateTemplate::Predicate {
             field: FieldRef::Named(name.clone()),
             op: *op,
-            // `?` placeholder rendered via the templating layer's
-            // `parse_template`. The vernacular renderer emits the
-            // Comparand verbatim, so we plant a sentinel value here
-            // that round-trips through `PNode::Display` as `?` —
-            // see `render_template` below.
-            comparands: vec![Comparand::Null],
-        })
+            comparands: vec![None],
+        }
     }).collect();
     match conjugate {
-        None => leaf_nodes.into_iter().next().expect("at least one leaf"),
-        Some(kind) => PNode::Conjugate(ConjugateNode {
+        None => leaf_nodes.remove(0),
+        Some(kind) => PredicateTemplate::Conjugate {
             conjugate_type: kind,
             children: leaf_nodes,
-        }),
+        },
     }
-}
-
-/// Render the constructed template, substituting `?` for the
-/// placeholder Null comparands so the result is a valid
-/// `gen_predicates_proto::parse_template` input.
-///
-/// Why we don't add a `?` variant to `Comparand`: the wire format
-/// is downstream of veks-anode's codec layer, which is the
-/// authoritative shape for predicates. Introducing a placeholder
-/// variant would leak the templating concern into the wire
-/// format. Instead, we use `Null` as the template-only sentinel
-/// in the in-memory tree and emit `?` at the textual layer.
-fn render_template(node: &PNode) -> String {
-    let s = node.to_string();
-    s.replace("NULL", "?")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -773,22 +752,12 @@ mod tests {
             pred("age", OpType::Ge),
             pred("name", OpType::Matches),
         ];
-        let node = build_template(&leaves, Some(ConjugateType::And));
-        let rendered = render_template(&node);
+        let rendered = build_template(&leaves, Some(ConjugateType::And)).to_string();
         assert_eq!(rendered, "(age >= ? AND name MATCHES ?)");
         let parsed = parse_template(&rendered).unwrap();
         // Walking the parsed template must find two `?` slots
         // (one per leaf).
-        let count = count_placeholders(&parsed);
-        assert_eq!(count, 2);
-    }
-
-    fn count_placeholders(t: &super::super::gen_predicates_proto::PredicateTemplate) -> usize {
-        use super::super::gen_predicates_proto::PredicateTemplate as T;
-        match t {
-            T::Predicate { comparands, .. } => comparands.iter().filter(|c| c.is_none()).count(),
-            T::Conjugate { children, .. } => children.iter().map(count_placeholders).sum(),
-        }
+        assert_eq!(parsed.open_slots(), 2);
     }
 
     /// `autodetect_metadata_source` finds metadata slabs nested
@@ -919,11 +888,10 @@ mod tests {
     #[test]
     fn wizard_single_field_renders_without_parens() {
         let leaves = vec![pred("age", OpType::Eq)];
-        let node = build_template(&leaves, None);
-        let rendered = render_template(&node);
+        let rendered = build_template(&leaves, None).to_string();
         assert_eq!(rendered, "age = ?");
         let parsed = parse_template(&rendered).unwrap();
-        assert_eq!(count_placeholders(&parsed), 1);
+        assert_eq!(parsed.open_slots(), 1);
     }
 
     /// The recommended predicate count scales with the
@@ -945,20 +913,11 @@ mod tests {
         assert_eq!(recommended_count(100_000_000), 10_000);
     }
 
-    /// `?` placeholder in the rendered template is the
-    /// templating-layer sentinel — confirms the wizard's
-    /// `Null → ?` substitution doesn't accidentally swallow
-    /// other NULL occurrences. (NULL inside a `'…'` text
-    /// literal isn't substituted because we use `replace` over
-    /// the whole string only when the renderer never emits
-    /// `NULL` inside string literals — `PNode::Display` always
-    /// quotes Text comparands, so a literal `NULL` only appears
-    /// at comparand positions.)
+    /// A single condition's open slot is written as `?`.
     #[test]
-    fn wizard_render_replaces_only_unquoted_null() {
+    fn wizard_single_condition_has_one_open_slot() {
         let leaves = vec![pred("status", OpType::Eq)];
-        let node = build_template(&leaves, None);
-        let rendered = render_template(&node);
+        let rendered = build_template(&leaves, None).to_string();
         assert_eq!(rendered, "status = ?");
     }
 }

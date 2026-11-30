@@ -73,14 +73,22 @@ pub enum Access {
 }
 
 impl Access {
-    /// The access name used in form specs and form ids: `eq`, `range`
-    /// (for [`Access::Ge`]) or `le`.
-    pub fn label(self) -> &'static str {
+    /// The operator a part with this access is written with.
+    pub fn op(self) -> OpType {
         match self {
-            Access::Eq => "eq",
-            Access::Ge => "range",
-            Access::Le => "le",
+            Access::Eq => OpType::Eq,
+            Access::Ge => OpType::Ge,
+            Access::Le => OpType::Le,
         }
+    }
+
+    /// The access name used in form specs and form ids: `eq`, `range`
+    /// (for [`Access::Ge`]) or `le`. The names are the predicate shape
+    /// key's (`veks_anode::pnode::shape`), which is what makes a
+    /// conjunctive form's id equal the shape key of every predicate
+    /// generated for it.
+    pub fn label(self) -> &'static str {
+        veks_core::formats::pnode::shape::access_label(self.op())
     }
 
     fn parse(s: &str) -> Result<Self, String> {
@@ -933,6 +941,29 @@ mod tests {
         assert!(Form::parse("a.eq+b.eq|c.eq").is_err());
         assert!(Form::parse("topic").is_err());
         assert!(Form::parse("topic.like").is_err());
+    }
+
+    /// **A conjunctive form's id is the shape key of its predicates.**
+    /// The `form` attribute a uniform profile publishes and the key a
+    /// consumer derives from each predicate are one string, for every
+    /// access a form can take and in either written order.
+    #[test]
+    fn a_form_id_is_the_shape_key_of_its_predicates() {
+        use veks_core::formats::pnode::shape::Shape;
+        for spec in [
+            "topic_l3.eq+citation_percentile.range",
+            "citation_percentile.range+topic_l3.eq",
+            "year.le+year.range",
+            "word_count.le",
+            "topic_l1.eq",
+        ] {
+            let form = Form::parse(spec).unwrap();
+            let predicate = PNode::Conjugate(ConjugateNode {
+                conjugate_type: ConjugateType::And,
+                children: form.parts.iter().map(|p| cmp(&p.field, p.access.op(), 1)).collect(),
+            });
+            assert_eq!(Shape::of(&predicate).unwrap().shape.key(), form.id(), "{spec}");
+        }
     }
 
     fn leaves(sels: &[f64], noop: Option<f64>) -> Vec<Leaf> {

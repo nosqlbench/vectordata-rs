@@ -4,6 +4,19 @@
 
 ### Added
 
+- **One predicate template.** `PredicateTemplate` and `parse_template`
+  moved from the pipeline's generator into `veks_anode::pnode::template`
+  and gained `of(&PNode)` (open every slot), `fill`, `open_slots` and a
+  `Display` that round-trips through the parser. Generation, the
+  wizard and the schema sidecar's template text now use it; the two
+  places that rendered a null-placeholder predicate and replaced
+  `NULL` with `?` are gone.
+- **Predicate shapes.** `veks_anode::pnode::shape` defines a flat
+  conjunction's conditions in canonical order and the stable,
+  label-safe key for them, `field.access` joined by `_`
+  (`citation_percentile.range_topic_l3.eq`) — the `form` id uniform
+  profiles already publish, now one definition the uniform generator
+  shares, extended to every operator.
 - **`veks merkle compare --left <dir> --right <dir>`** compares two
   directory hierarchies by their merkle trees, file for file by path
   relative to each root. A file is compared when either side holds a
@@ -101,6 +114,7 @@
 
 ### Changed
 
+- `OpType` implements `Hash`.
 - **The explorer's power iteration runs across cores.** Each pass over
   the sample is summed in fixed-size tasks in a fixed order, so the
   components are the same bits at any thread count. Components stop at
