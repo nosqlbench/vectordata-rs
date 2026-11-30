@@ -5,8 +5,21 @@ Preflight verification for dataset readiness.
 ## Usage
 
 ```bash
-veks check [--check-all] [--json] [--quiet]
+veks check [--check-all] [--exhaustive] [--json] [--quiet]
 ```
+
+`--exhaustive` checks every query of every filtered ground truth
+against the rows its predicate admits, and reads every admitted row to
+hold it to ascending order. Without it, every query's depth is checked
+and 64 queries spread across each profile are checked in full. The
+exhaustive pass reads the whole `metadata_results` facet of every
+profile, which for a large profile is tens of gigabytes; run it once
+before publishing.
+
+A dataset that declares partition profiles is also held to the
+[label audit](./verify-partition-profiles.md): every partition against
+the default profile it was cut from. Its failures are reported with the
+audit's check names.
 
 ## Example
 

@@ -480,7 +480,7 @@ fn error_result(message: String, start: Instant) -> CommandResult {
 ///
 /// Returns one label value per record. Validates that the record count
 /// matches `expected_count`.
-fn read_metadata_labels(path: &Path, expected_count: usize) -> Result<Vec<u64>, String> {
+pub(crate) fn read_metadata_labels(path: &Path, expected_count: usize) -> Result<Vec<u64>, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     if ext == "slab" {
@@ -601,7 +601,7 @@ fn remove_if_symlink(path: &Path) {
 ///
 /// Returns one label value per predicate. Validates that the count
 /// matches `expected_count`.
-fn read_predicate_labels(path: &Path, expected_count: usize) -> Result<Vec<u64>, String> {
+pub(crate) fn read_predicate_labels(path: &Path, expected_count: usize) -> Result<Vec<u64>, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     if ext == "slab" {

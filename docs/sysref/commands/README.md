@@ -66,6 +66,7 @@ Every command with a working example run against the
 | [verify predicates-sqlite](./verify-predicates-sqlite.md) | SQLite oracle verification |
 | [verify alignment](./verify-alignment.md) | Row-count/ordinal alignment between artifacts (embed-contract gate) |
 | [verify predicate-strata](./verify-predicate-strata.md) | A stratified predicate set's claims against its answer keys, per profile |
+| [verify partition-profiles](./verify-partition-profiles.md) | The label audit: every partition profile against the default profile it was cut from |
 
 ## Merkle
 

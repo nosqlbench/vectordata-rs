@@ -64,6 +64,19 @@
   open. It is the dataset the pipeline's end-to-end test builds and
   verifies; `VEKS_REGENERATE_FIXTURE=1 cargo test -p veks --test
   e2e_topic_predicates` rewrites it.
+- **`verify partition-profiles`: the label audit.** Holds a
+  label-partitioned dataset to itself: predicates against metadata, the
+  filtered ground truth, and every partition profile's row counts,
+  vectors and ground truth against the default profile it was cut
+  from. A partition's truth and the filtered truth must name the same
+  neighbors for every query, except for a tie at the depth boundary,
+  which is verified by recomputing the distance from the vectors. It
+  stops at the first inconsistency naming the check, the profile and
+  the row, or runs every check with `--all`. `veks check` runs it for
+  any dataset that declares partitions, and `veks prepare import` adds
+  it as a per-partition step after each partition's ground truth. It
+  replaces the `vectordata/audit` workload of nmbrs, whose check names
+  and defect-variant fixture it keeps.
 - **Ground truth read as what it means.** `vectordata::ground_truth`
   states the definition of a ground-truth row once — a row's neighbors
   are its entries before the first negative one, the rest of it is

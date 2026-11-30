@@ -73,6 +73,7 @@ each run against the synthetic-1k test fixture.
 | `verify filtered-knn-consolidated` | Verify filtered KNN with tie-break handling |
 | `verify predicate-results` | Consolidated predicate verification (slab mode) |
 | `verify predicate-strata` | Hold a stratified predicate set's recorded counts, bands and query_in_filter labels against its answer keys at every profile |
+| `verify partition-profiles` | The label audit: every partition profile's counts, vectors and ground truth against the default profile, with boundary ties verified by distance |
 
 ---
 

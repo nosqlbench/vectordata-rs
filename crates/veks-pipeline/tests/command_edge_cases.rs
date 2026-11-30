@@ -2651,7 +2651,7 @@ const ALL_COMMANDS: &[&str] = &[
     // transform
     "transform convert", "transform extract", "transform ordinals",
     // verify
-    "verify knn-groundtruth", "verify predicate-results",
+    "verify knn-groundtruth", "verify partition-profiles", "verify predicate-results",
     "verify knn-consolidated", "verify filtered-knn-consolidated",
     "verify predicates-consolidated", "verify predicates-sqlite",
     // catalog

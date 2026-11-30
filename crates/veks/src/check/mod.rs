@@ -70,6 +70,14 @@ pub struct CheckArgs {
     #[arg(long)]
     pub update_pipeline: bool,
 
+    /// Check every query of every filtered ground truth against the
+    /// rows its predicate admits, reading every admitted row. The
+    /// default checks every query's depth and a spread of queries in
+    /// full; this reads the whole `metadata_results` facet of each
+    /// profile, which for a large profile is tens of gigabytes
+    #[arg(long)]
+    pub exhaustive: bool,
+
     /// Emit results as JSON
     #[arg(long)]
     pub json: bool,
@@ -181,7 +189,7 @@ pub fn run(args: CheckArgs) {
     if is_dataset_context && (run_all || args.check_pipelines) {
         results.push(check_dataset_attributes(&dataset_files));
         results.push(check_conformance(&dataset_files));
-        results.push(profiles::check(&dataset_files));
+        results.push(profiles::check(&dataset_files, args.exhaustive));
         results.push(check_readme(&dataset_files));
     }
     if run_publish {

@@ -17,12 +17,16 @@ use std::path::{Path, PathBuf};
 
 use super::{rel_display, CheckResult};
 
-pub fn check(dataset_files: &[PathBuf]) -> CheckResult {
-    check_with(dataset_files, &mut super::progress::StderrSink::default())
+pub fn check(dataset_files: &[PathBuf], exhaustive: bool) -> CheckResult {
+    check_with(dataset_files, exhaustive, &mut super::progress::StderrSink::default())
 }
 
 /// [`check`], reporting the scans it runs to `sink`.
-pub fn check_with(dataset_files: &[PathBuf], sink: &mut dyn super::progress::ScanSink) -> CheckResult {
+pub fn check_with(
+    dataset_files: &[PathBuf],
+    exhaustive: bool,
+    sink: &mut dyn super::progress::ScanSink,
+) -> CheckResult {
     let mut failures: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     for ds_path in dataset_files {
@@ -54,7 +58,8 @@ pub fn check_with(dataset_files: &[PathBuf], sink: &mut dyn super::progress::Sca
         }
         check_profiles(&config, ds_dir, &ds_rel, tagged, &mut failures, &mut notes);
         check_quantization(&config, ds_dir, &ds_rel, &mut failures);
-        check_ground_truth(&config, ds_dir, &ds_rel, &mut failures, sink);
+        check_ground_truth(&config, ds_dir, &ds_rel, exhaustive, &mut failures, sink);
+        check_partitions(&config, ds_dir, &ds_rel, &mut failures, &mut notes, sink);
         check_layers(&config, ds_dir, &ds_rel, tagged, &mut failures, &mut notes);
     }
     if failures.is_empty() {
@@ -305,17 +310,24 @@ fn check_layers(
 }
 
 /// EA-33: a profile's facets belong together — vectordata's
-/// verification (`TestDataViewExt::verify_report`, V1–V7): a ground
+/// verification (`TestDataViewExt::verify_report`, V1–V10): a ground
 /// truth has one row per query, its distances one row per row of
-/// indices and its width, every index names a base vector or, in a
-/// filtered truth, is the `-1` sentinel of a short row; the queries
-/// have the base's dimension; a declared base count is the base's.
-/// Facets not written yet are skipped, as a dataset being built has
-/// them. The index scan reports progress.
+/// indices and its width, padded where the indices are; every row
+/// meets the ground-truth row definition (neighbors before padding,
+/// the padding `-1`, each neighbor a base vector named once); the
+/// filtered truths agree with the rows their predicates admit; the
+/// queries have the base's dimension; a declared base count is the
+/// base's. Facets not written yet are skipped, as a dataset being built
+/// has them. The scans report progress.
+///
+/// `exhaustive` checks every query of a filtered truth against its
+/// admitted row and reads every admitted row; without it every query's
+/// depth is checked and a spread of queries in full.
 fn check_ground_truth(
     config: &vectordata::dataset::DatasetConfig,
     ds_dir: &Path,
     ds_rel: &str,
+    exhaustive: bool,
     failures: &mut Vec<String>,
     sink: &mut dyn super::progress::ScanSink,
 ) {
@@ -326,7 +338,15 @@ fn check_ground_truth(
             return;
         }
     };
-    let options = vectordata::verify::VerifyOptions { skip_absent: true, ..Default::default() };
+    let options = vectordata::verify::VerifyOptions {
+        skip_absent: true,
+        filtered_rows: if exhaustive {
+            vectordata::verify::FilteredRows::Every
+        } else {
+            vectordata::verify::FilteredRows::Spread
+        },
+        ..Default::default()
+    };
     for name in config.profiles.profiles.keys() {
         if config.profiles.layered && config.profiles.is_layer(name) {
             continue;
@@ -343,6 +363,54 @@ fn check_ground_truth(
             });
             failures.push(format!("{ds_rel}: profile '{name}' {failure} (EA-33)"));
         }
+    }
+}
+
+/// A label-partitioned dataset is consistent with itself — the
+/// label audit (`verify partition-profiles`): every partition profile
+/// against the default profile it was cut from, by row counts, by
+/// payload, and by its ground truth against the filtered ground truth
+/// of the queries it stands for. Every check runs, and each reports
+/// its first failure per profile.
+///
+/// A dataset with no partition profile has nothing to audit. One whose
+/// partitions are declared and not all written yet is still being
+/// built, and is left to the pipeline checks.
+fn check_partitions(
+    config: &vectordata::dataset::DatasetConfig,
+    ds_dir: &Path,
+    ds_rel: &str,
+    failures: &mut Vec<String>,
+    notes: &mut Vec<String>,
+    sink: &mut dyn super::progress::ScanSink,
+) {
+    use veks_pipeline::pipeline::commands::verify_partitions::{AuditOptions, audit_label_dataset};
+    let partitions: Vec<&vectordata::dataset::profile::DSProfile> =
+        config.profiles.profiles.values().filter(|p| p.partition).collect();
+    if partitions.is_empty() {
+        return;
+    }
+    let written = partitions.iter().all(|profile| {
+        ["base_vectors", "query_vectors", "neighbor_indices"]
+            .iter()
+            .all(|facet| profile.views.get(*facet).is_some_and(|view| ds_dir.join(&view.source.path).exists()))
+    });
+    if !written {
+        return;
+    }
+    let mut progress = |label: &str, done: u64, total: u64| sink.report(&format!("{ds_rel}: {label}"), done, total);
+    let options = AuditOptions { fail_fast: false, ..Default::default() };
+    match audit_label_dataset(ds_dir, options, &mut progress) {
+        Ok(report) => {
+            for failure in &report.failures {
+                failures.push(format!("{ds_rel}: {failure} (label audit)"));
+            }
+            if !report.unselected.is_empty() {
+                let labels: Vec<String> = report.unselected.iter().map(u64::to_string).collect();
+                notes.push(format!("{ds_rel}: no query selects label(s) {}", labels.join(", ")));
+            }
+        }
+        Err(e) => failures.push(format!("{ds_rel}: the label audit could not run: {e} (label audit)")),
     }
 }
 
@@ -562,7 +630,12 @@ mod tests {
         let mut d = Vec::new();
         for r in 0..dist_rows {
             d.extend_from_slice(&(k as i32).to_le_bytes());
-            for c in 0..k { d.extend_from_slice(&((r * k + c) as f32).to_le_bytes()); }
+            // A padded slot's distance is +infinity, as the writers pad.
+            for c in 0..k {
+                let padded = r < gt_rows && ids(r, c) < 0;
+                let v = if padded { f32::INFINITY } else { (r * k + c) as f32 };
+                d.extend_from_slice(&v.to_le_bytes());
+            }
         }
         std::fs::write(dir.join(format!("{dist}.fvecs")), d).unwrap();
         format!(
@@ -579,10 +652,10 @@ mod tests {
         let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 4, 3, "neighbor_indices", "neighbor_distances",
             |r, c| if (r, c) == (1, 2) { 10 } else { ((r + c) % 10) as i32 });
         let p = dataset(tmp.path(), &yaml);
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed, "{:?}", r.messages);
         assert!(
-            r.messages.iter().any(|m| m.contains("neighbor_indices") && m.contains("row 1") && m.contains("10") && m.contains("base vectors")),
+            r.messages.iter().any(|m| m.contains("neighbor_indices") && m.contains("row 1 position 2 holds 10") && m.contains("names no base vector of 10")),
             "{:?}", r.messages
         );
     }
@@ -598,7 +671,7 @@ mod tests {
         let queries: Vec<u8> = (0..3).flat_map(|i| [3i32.to_le_bytes(), (i as f32).to_le_bytes(), 0f32.to_le_bytes(), 1f32.to_le_bytes()].concat()).collect();
         std::fs::write(tmp.path().join("query_vectors.fvecs"), queries).unwrap();
         let p = dataset(tmp.path(), &yaml);
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed, "{:?}", r.messages);
         assert!(
             r.messages.iter().any(|m| m.contains("query_vectors") && m.contains("has dimension 3; the base has 2")),
@@ -613,42 +686,49 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let yaml = ground_truth_files(tmp.path(), 10, 3, 4, 2, 4, "neighbor_indices", "neighbor_distances", |r, c| ((r + c) % 10) as i32);
         let p = dataset(tmp.path(), &yaml);
-        let r = check(std::slice::from_ref(&p));
+        let r = check(std::slice::from_ref(&p), false);
         assert!(!r.passed, "{:?}", r.messages);
         assert!(r.messages.iter().any(|m| m.contains("neighbor_indices") && m.contains("4 rows for 3 queries")), "{:?}", r.messages);
 
         let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 2, 2, "neighbor_indices", "neighbor_distances", |r, c| ((r + c) % 10) as i32);
         dataset(tmp.path(), &yaml);
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed, "{:?}", r.messages);
         assert!(r.messages.iter().any(|m| m.contains("neighbor_distances") && m.contains("2 rows") && m.contains("3 rows")), "{:?}", r.messages);
     }
 
-    /// **A filtered truth allows the `-1` sentinel of a short row** —
-    /// a pre-filtered row when fewer than K base vectors pass the
-    /// predicate, a post-filtered row whenever the intersection is
-    /// short — **and the plain truth does not**: it ranks every base
-    /// vector.
+    /// **Every truth allows the `-1` padding of a short row, at its
+    /// end** — a pre-filtered row when fewer than K base vectors pass
+    /// the predicate, a post-filtered row whenever the intersection is
+    /// short, the plain truth when the base holds fewer than K vectors
+    /// — **and none allows it anywhere else**: one row definition for
+    /// all three.
     #[test]
-    fn a_filtered_truth_allows_the_minus_one_sentinel_and_a_plain_one_does_not() {
+    fn every_truth_allows_padding_at_the_end_of_a_row_and_nowhere_else() {
         let tmp = tempfile::tempdir().unwrap();
-        let sparse = |r: usize, c: usize| if c == 1 { -1 } else { ((r + c) % 10) as i32 };
         let p = tmp.path().join("dataset.yaml");
-        for (idx, dist) in [
+        let truths = [
+            ("neighbor_indices", "neighbor_distances"),
             ("postfiltered_neighbor_indices", "postfiltered_neighbor_distances"),
             ("prefiltered_neighbor_indices", "prefiltered_neighbor_distances"),
-        ] {
-            let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 2, 3, idx, dist, sparse);
+        ];
+        let tail = |r: usize, c: usize| if c == 2 { -1 } else { ((r + c) % 10) as i32 };
+        let middle = |r: usize, c: usize| if c == 1 { -1 } else { ((r + c) % 10) as i32 };
+        for (idx, dist) in truths {
+            let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 3, 3, idx, dist, tail);
             dataset(tmp.path(), &yaml);
-            let r = check(std::slice::from_ref(&p));
+            let r = check(std::slice::from_ref(&p), false);
             assert!(r.passed, "{idx}: {:?}", r.messages);
-        }
 
-        let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 2, 3, "neighbor_indices", "neighbor_distances", sparse);
-        dataset(tmp.path(), &yaml);
-        let r = check(&[p]);
-        assert!(!r.passed, "{:?}", r.messages);
-        assert!(r.messages.iter().any(|m| m.contains("neighbor_indices") && m.contains("-1") && m.contains("sentinel")), "{:?}", r.messages);
+            let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 3, 3, idx, dist, middle);
+            dataset(tmp.path(), &yaml);
+            let r = check(std::slice::from_ref(&p), false);
+            assert!(!r.passed, "{idx}: {:?}", r.messages);
+            assert!(
+                r.messages.iter().any(|m| m.contains(&format!("V5 {idx}")) && m.contains("row 0 position 2") && m.contains("after the sentinel at position 1")),
+                "{idx}: {:?}", r.messages
+            );
+        }
     }
 
     /// **The scan reports progress**: a capturing sink hears the start,
@@ -659,7 +739,7 @@ mod tests {
         let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 4, 3, "neighbor_indices", "neighbor_distances", |r, c| ((r * 3 + c) % 10) as i32);
         let p = dataset(tmp.path(), &yaml);
         let mut lines: Vec<String> = Vec::new();
-        let r = check_with(std::slice::from_ref(&p), &mut lines);
+        let r = check_with(std::slice::from_ref(&p), false, &mut lines);
         assert!(r.passed, "{:?}", r.messages);
         let scan: Vec<&String> = lines.iter().filter(|l| l.contains("scanning neighbor_indices of profile 'default'")).collect();
         assert!(scan.len() >= 2, "{lines:?}");
@@ -728,7 +808,7 @@ mod tests {
                 |r, c| I::from_value(vectordata::typed_access::Value::Int(((r * 3 + c) % 10) as i128)).unwrap(),
                 |r, c| (r * 4 + c) as f32,
             ));
-            let r = check(&[p]);
+            let r = check(&[p], false);
             assert!(r.passed, "{ty} indices: {:?}", r.messages);
         }
         for &ty in ElementType::ALL.iter().filter(|t| t.is_float()) {
@@ -738,7 +818,7 @@ mod tests {
                 |r, c| ((r * 3 + c) % 10) as i32,
                 |r, c| D::from_value(vectordata::typed_access::Value::Int((r * 4 + c) as i128)).unwrap(),
             ));
-            let r = check(&[p]);
+            let r = check(&[p], false);
             assert!(r.passed, "{ty} distances: {:?}", r.messages);
         }
     }
@@ -756,7 +836,7 @@ mod tests {
             |r, c| if (r, c) == (2, 1) { i64::MAX as u64 + 1 } else { ((r * 3 + c) % 10) as u64 },
             |r, c| (r * 4 + c) as f32,
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed, "{:?}", r.messages);
         assert!(
             r.messages.iter().any(|m| {
@@ -775,7 +855,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let yaml = ground_truth_files(tmp.path(), 10, 3, 3, 4, 3, "neighbor_indices", "neighbor_distances", |r, c| ((r * 3 + c) % 10) as i32);
         let p = dataset(tmp.path(), &yaml);
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(r.passed, "{:?}", r.messages);
     }
 
@@ -789,7 +869,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         quantized_files(tmp.path(), 5, 5, 5, 5);
         let p = dataset(tmp.path(), &format!("format_version: 1\nname: q\n{QUANT_ATTR}profiles:\n  default:\n{QUANT_VIEWS}"));
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(r.passed, "{:?}", r.messages);
     }
 
@@ -809,11 +889,11 @@ mod tests {
         let views = QUANT_VIEWS.replace("base_vectors.bvecs", "base_vectors.i8vecs");
         let signed = QUANT_ATTR.replace("codes: u8", "codes: i8").replace("range: [0, 255]", "range: [-127, 127]");
         let p = dataset(tmp.path(), &format!("format_version: 1\nname: q\n{signed}profiles:\n  default:\n{views}"));
-        let r = check(std::slice::from_ref(&p));
+        let r = check(std::slice::from_ref(&p), false);
         assert!(r.passed, "{:?}", r.messages);
 
         dataset(tmp.path(), &format!("format_version: 1\nname: q\n{QUANT_ATTR}profiles:\n  default:\n{views}"));
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed, "u8 codes over an i8 base: {:?}", r.messages);
         assert!(r.messages.iter().any(|m| m.contains("u8") && m.contains("i8")), "{:?}", r.messages);
     }
@@ -825,7 +905,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         quantized_files(tmp.path(), 5, 5, 5, 5);
         let p = dataset(tmp.path(), &format!("format_version: 1\nname: q\nprofiles:\n  default:\n{QUANT_VIEWS}"));
-        let r = check(std::slice::from_ref(&p));
+        let r = check(std::slice::from_ref(&p), false);
         assert!(!r.passed);
         assert!(r.messages.iter().any(|m| m.contains("no `quantization` attribute")), "{:?}", r.messages);
 
@@ -833,7 +913,7 @@ mod tests {
             tmp.path(),
             &format!("format_version: 1\nname: q\n{QUANT_ATTR}profiles:\n  default:\n    base_vectors: base_vectors.bvecs\n    quant_scale: quant_scale.f32\n"),
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed);
         assert!(r.messages.iter().any(|m| m.contains("1 of the three quantization columns")), "{:?}", r.messages);
     }
@@ -845,13 +925,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         quantized_files(tmp.path(), 5, 5, 5, 5);
         let p = dataset(tmp.path(), &format!("format_version: 1\nname: q\n{QUANT_ATTR}profiles:\n  default:\n    base_vectors: base_vectors.bvecs\n"));
-        let r = check(std::slice::from_ref(&p));
+        let r = check(std::slice::from_ref(&p), false);
         assert!(!r.passed);
         assert!(r.messages.iter().any(|m| m.contains("declares no quantization columns")), "{:?}", r.messages);
 
         let wrong = QUANT_ATTR.replace("codes: u8", "codes: i8");
         dataset(tmp.path(), &format!("format_version: 1\nname: q\n{wrong}profiles:\n  default:\n{QUANT_VIEWS}"));
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed);
         assert!(r.messages.iter().any(|m| m.contains("codes are i8 but base_vectors")), "{:?}", r.messages);
     }
@@ -875,11 +955,11 @@ mod tests {
         };
 
         let p = dataset(tmp.path(), &format!("format_version: 1\nname: q\n{}profiles:\n  default:\n{views}", attr("i8")));
-        let r = check(std::slice::from_ref(&p));
+        let r = check(std::slice::from_ref(&p), false);
         assert!(r.passed, "{:?}", r.messages);
 
         dataset(tmp.path(), &format!("format_version: 1\nname: q\n{}profiles:\n  default:\n{views}", attr("u8")));
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed, "{:?}", r.messages);
         assert!(
             r.messages.iter().any(|m| m.contains("codes are u8 but base_vectors base_vectors.i8vecs holds i8")),
@@ -895,7 +975,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         quantized_files(tmp.path(), 5, 5, 4, 5);
         let p = dataset(tmp.path(), &format!("format_version: 1\nname: q\n{QUANT_ATTR}profiles:\n  default:\n{QUANT_VIEWS}"));
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed);
         assert!(
             r.messages.iter().any(|m| m.contains("quant_zero_point quant_zero_point.i32 holds 4 values for 5 base vectors")),
@@ -910,12 +990,12 @@ mod tests {
     fn a_dataset_must_state_its_version() {
         let tmp = tempfile::tempdir().unwrap();
         let p = dataset(tmp.path(), "name: t\nprofiles:\n  default:\n    base_vectors: b.fvec\n");
-        let r = check(std::slice::from_ref(&p));
+        let r = check(std::slice::from_ref(&p), false);
         assert!(!r.passed);
         assert!(r.messages.iter().any(|m| m.contains("no format_version")), "{:?}", r.messages);
 
         dataset(tmp.path(), "format_version: 1\nname: t\nprofiles:\n  default:\n    base_vectors: b.fvec\n");
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(r.passed, "{:?}", r.messages);
         assert!(r.messages.iter().any(|m| m.contains("predates tag schemas")), "{:?}", r.messages);
     }
@@ -933,7 +1013,7 @@ mod tests {
              maxk: 10\n      nested:\n        a: 1\n  a:\n    inherits: default\n    base_count: 100\n    attributes:\n      \
              size: 100\n  b:\n    inherits: default\n    base_count: 100\n    attributes:\n      size: 100\n",
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed);
         let all = r.messages.join("\n");
         assert!(all.contains("'maxk' shadows a structural key"), "{all}");
@@ -956,7 +1036,7 @@ mod tests {
              metadata_results: profiles/10m/r.slab\n  10m-set:\n    inherits: 10m\n    base_count: 10\n    \
              metadata_results: profiles/10m-set/r.slab\n    metadata_predicates: profiles/10m-set/p.slab\n",
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         let all = r.messages.join("\n");
         assert!(all.contains("profile '10m' declares metadata_results that its direct child '10m-set' overrides"), "{all}");
         assert!(!all.contains("'default' declares neighbor_indices that"), "ground truth does not cross a size step: {all}");
@@ -970,7 +1050,7 @@ mod tests {
     fn implicit_parents_are_advisory_below_three() {
         let tmp = tempfile::tempdir().unwrap();
         let p = dataset(tmp.path(), "format_version: 2\nname: t\nprofiles:\n  default:\n    base_vectors: b.fvec\n  10m:\n    base_count: 10\n");
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(r.passed, "{:?}", r.messages);
         assert!(r.messages.iter().any(|m| m.contains("`10m` names no parent") && m.contains("refused from format_version 3")), "{:?}", r.messages);
     }
@@ -986,7 +1066,7 @@ mod tests {
              base_vectors: b.fvec\n    attributes:\n      family: stratified\n  10m:\n    inherits: default\n    \
              base_count: 10\n    attributes:\n      size: 10m\n",
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed);
         assert!(r.messages.iter().any(|m| m.contains("profile '10m' lacks the schema tag(s) family")), "{:?}", r.messages);
     }
@@ -1043,7 +1123,7 @@ mod tests {
              metadata_results: profiles/default/r.slab\n    prefiltered_neighbor_indices: profiles/default/f.ivec\n    \
              attributes:\n      predicates: mixed\n",
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(!r.passed);
         let all = r.messages.join("\n");
         assert!(all.contains("results index profiles/default/r.slab holds 3 rows but its predicate slab profiles/base/p.slab holds 2 predicates"), "{all}");
@@ -1060,7 +1140,7 @@ mod tests {
              base_vectors: b.fvec\n    attributes:\n      size: 1k\n  100:\n    inherits: default\n    base_count: 100\n    \
              attributes:\n      size: 100\n",
         );
-        let r = check(&[p]);
+        let r = check(&[p], false);
         assert!(r.passed, "{:?}", r.messages);
     }
 }
