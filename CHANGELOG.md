@@ -4,6 +4,13 @@
 
 ### Added
 
+- **A `shape` vernacular.** `Vernacular::Shape` (`codec_by_name("shape")`)
+  renders a predicate as its shape key and a record as its fields'
+  `name.type`. A predicate with no shape is refused: `Text` now returns
+  a decode error for a record its vernacular cannot render
+  (`anode_vernacular::try_render`), which no other vernacular does.
+  `Vernacular::ALL`, `Vernacular::name` and `records::codec_names()`
+  complete the by-name surface.
 - **One predicate template.** `PredicateTemplate` and `parse_template`
   moved from the pipeline's generator into `veks_anode::pnode::template`
   and gained `of(&PNode)` (open every slot), `fill`, `open_slots` and a
@@ -29,12 +36,20 @@
   one structure whatever their lengths. `MValue::default_for(tag)` is a
   type's default value. Together they are how a layout record is
   written, from records or from a schema.
+- **A codec resolved by name can be applied to a facet.** `Box<dyn
+  RecordCodec>` and `&C` now implement `RecordCodec`, so
+  `facet.decode(codec_by_name("cql")?)` works as `facet.decode(Text(..))`
+  does. Before, a by-name codec could only be called on bytes by hand.
 - **Predicate shapes.** `veks_anode::pnode::shape` defines a flat
   conjunction's conditions in canonical order and the stable,
   label-safe key for them, `field.access` joined by `_`
   (`citation_percentile.range_topic_l3.eq`) — the `form` id uniform
   profiles already publish, now one definition the uniform generator
   shares, extended to every operator.
+- **`RecordFacet::record_shared`** and
+  `veks_apicore::records::SharedBytes`: a record's bytes behind a
+  shared owner instead of a borrow — the mapping itself when the record
+  is mapped, so nothing is copied or allocated.
 - `TypeTag::ALL` and `TypeTag::from_name` complete the tag surface.
 - **`veks merkle compare --left <dir> --right <dir>`** compares two
   directory hierarchies by their merkle trees, file for file by path
@@ -133,6 +148,9 @@
 
 ### Changed
 
+- **Reading a mapped slab record no longer allocates.** Each read
+  copied the page's four-byte size header out of the mapping; it is
+  now read in place.
 - `OpType` implements `Hash`.
 - **The explorer's power iteration runs across cores.** Each pass over
   the sample is summed in fixed-size tasks in a fixed order, so the

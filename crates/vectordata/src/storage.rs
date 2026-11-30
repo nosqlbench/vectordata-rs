@@ -804,6 +804,15 @@ impl Storage {
         }
     }
 
+    /// Where `part` starts in this storage, when `part` is a slice of
+    /// its mapping. `None` when the storage is not mapped, is a series
+    /// (which has no single mapping), or `part` lies outside it.
+    pub(crate) fn offset_of(&self, part: &[u8]) -> Option<u64> {
+        let base = self.mmap_base()? as usize;
+        let offset = (part.as_ptr() as usize).checked_sub(base)?;
+        (offset as u64 + part.len() as u64 <= self.total_size()).then_some(offset as u64)
+    }
+
     /// Total size in bytes.
     pub(crate) fn total_size(&self) -> u64 {
         match self {
@@ -1565,5 +1574,22 @@ mod part_range_tests {
             "RssFile {} kB → {} kB after releasing {} bytes",
             before, after, total
         );
+    }
+}
+
+/// A mapped storage owns bytes for as long as it is held.
+///
+/// The contract [`SharedOwner`](veks_apicore::records::SharedOwner)
+/// asks for — the same bytes for the same range for the owner's life —
+/// holds because a mapping, once made, is never replaced: a local
+/// file's is a plain field, and a cached or remote file's is a
+/// `OnceLock` set when the file becomes complete (see
+/// `veks_transport::files`). A handle is only ever made over a range
+/// the mapping already served, so the mapping exists whenever it is
+/// read.
+impl veks_apicore::records::SharedOwner for Storage {
+    fn bytes(&self, offset: u64, len: usize) -> &[u8] {
+        self.mmap_slice(offset, len as u64)
+            .expect("a shared handle is only made over a range the mapping has already served")
     }
 }

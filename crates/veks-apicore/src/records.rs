@@ -71,6 +71,25 @@ pub trait RecordCodec {
     fn decode(&self, bytes: &[u8]) -> Result<Self::Out>;
 }
 
+/// A boxed codec is that codec. A codec resolved by name comes boxed,
+/// with its type erased; this is what lets it be applied to a facet
+/// like one named in a type, so the two reach the same read path.
+impl<C: RecordCodec + ?Sized> RecordCodec for Box<C> {
+    type Out = C::Out;
+    fn decode(&self, bytes: &[u8]) -> Result<C::Out> {
+        (**self).decode(bytes)
+    }
+}
+
+/// A codec by reference is that codec: one compiled once and applied to
+/// many facets, or held by its owner while a reader borrows it.
+impl<C: RecordCodec + ?Sized> RecordCodec for &C {
+    type Out = C::Out;
+    fn decode(&self, bytes: &[u8]) -> Result<C::Out> {
+        (**self).decode(bytes)
+    }
+}
+
 /// One container of records — a slab, or one shard of a series of
 /// them — addressed from zero: what an implementation hands a
 /// [`RecordFacet`] to read through. A codec ([`RecordCodec`]) types
@@ -117,8 +136,146 @@ pub trait RecordContainer: Send + Sync {
     /// Record `local`'s bytes: borrowed when mapped, owned when fetched.
     fn record(&self, local: u64) -> Result<std::borrow::Cow<'_, [u8]>>;
 
+    /// Record `local`'s bytes behind a shared owner, with no lifetime:
+    /// what a caller keeps past the read, moves to another thread or
+    /// stores in a value of its own.
+    ///
+    /// The default copies the record into a buffer the handle owns. An
+    /// implementation whose records live in storage it can share — a
+    /// mapping — overrides this to hand out that storage and a range
+    /// into it, so the read copies and allocates nothing.
+    fn record_shared(&self, local: u64) -> Result<SharedBytes> {
+        Ok(SharedBytes::from_vec(self.record(local)?.into_owned()))
+    }
+
     /// The same container's sibling namespace `name`.
     fn namespaced(&self, name: &str) -> Box<dyn RecordContainer>;
+}
+
+/// Storage that can hand out its bytes for as long as it is held.
+///
+/// The owner behind a [`SharedBytes`]: a memory mapping, or a buffer.
+/// `bytes` must return the same bytes for the same range for the life
+/// of the owner — a mapping that could be replaced, or a buffer that
+/// could be rewritten, is not one.
+pub trait SharedOwner: Send + Sync + 'static {
+    /// `len` bytes at `offset`.
+    fn bytes(&self, offset: u64, len: usize) -> &[u8];
+}
+
+impl SharedOwner for Vec<u8> {
+    fn bytes(&self, offset: u64, len: usize) -> &[u8] {
+        &self[offset as usize..offset as usize + len]
+    }
+}
+
+/// A run of bytes with a shared owner and no lifetime.
+///
+/// A record read as a borrow lives as long as the facet it came from.
+/// This is the same bytes held by reference count instead: cloning it
+/// copies nothing, it may cross threads, and it keeps its storage
+/// alive for as long as any clone exists. Where the record is mapped
+/// the owner is the mapping, so nothing was copied to make it; where
+/// the record's page was fetched the owner is the buffer it was read
+/// into.
+///
+/// Holding one keeps its storage open — a mapping and its file, for a
+/// mapped record. That is harmless for a value held for one unit of
+/// work and worth knowing for a caller that collects them.
+///
+/// ```
+/// use veks_apicore::records::SharedBytes;
+///
+/// let whole = SharedBytes::from_vec(b"hello, world".to_vec());
+/// let word = whole.slice(7, 5).unwrap();
+/// drop(whole);                       // the sub-range keeps the buffer alive
+/// assert_eq!(&*word, b"world");
+/// assert_eq!(word.clone().len(), 5); // a clone shares it
+/// assert!(word.slice(3, 9).is_none(), "a range past the end is refused");
+/// ```
+#[derive(Clone)]
+pub struct SharedBytes {
+    owner: std::sync::Arc<dyn SharedOwner>,
+    offset: u64,
+    len: usize,
+}
+
+impl SharedBytes {
+    /// `len` bytes at `offset` of `owner`. For an implementation
+    /// handing out its own storage; the range must lie inside it.
+    pub fn new(owner: std::sync::Arc<dyn SharedOwner>, offset: u64, len: usize) -> Self {
+        SharedBytes { owner, offset, len }
+    }
+
+    /// The whole of an owned buffer.
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        SharedBytes { owner: std::sync::Arc::new(bytes), offset: 0, len }
+    }
+
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        self.owner.bytes(self.offset, self.len)
+    }
+
+    /// How many bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `len` bytes at `start` of this run, sharing its owner. `None`
+    /// when the range does not lie inside it.
+    pub fn slice(&self, start: usize, len: usize) -> Option<SharedBytes> {
+        (start.checked_add(len)? <= self.len).then(|| SharedBytes {
+            owner: self.owner.clone(),
+            offset: self.offset + start as u64,
+            len,
+        })
+    }
+
+    /// The sub-run of this one that `part` is, sharing its owner.
+    /// `None` when `part` is not a slice of [`as_slice`](Self::as_slice).
+    ///
+    /// For a parser that walked the borrowed bytes and wants to keep a
+    /// piece of them: it hands back the slice it found.
+    pub fn slice_of(&self, part: &[u8]) -> Option<SharedBytes> {
+        let whole = self.as_slice();
+        let start = (part.as_ptr() as usize).checked_sub(whole.as_ptr() as usize)?;
+        self.slice(start, part.len())
+    }
+}
+
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for SharedBytes {
+    /// Equal bytes, whoever owns them.
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SharedBytes {}
+
+impl std::fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedBytes").field("len", &self.len).finish_non_exhaustive()
+    }
 }
 
 impl RecordFacet {
@@ -231,6 +388,19 @@ impl RecordFacet {
     pub fn record_bytes(&self, ordinal: u64) -> Result<std::borrow::Cow<'_, [u8]>> {
         let (container, local) = self.locate(ordinal)?;
         container.record(local)
+    }
+
+    /// One record's bytes behind a shared owner, with no lifetime.
+    ///
+    /// [`record_bytes`](Self::record_bytes) borrows from the facet, so
+    /// its result cannot outlive it. This hands back the same bytes
+    /// held by reference count: the mapping itself when the record is
+    /// mapped (nothing copied, nothing allocated), the buffer it was
+    /// read into when its page was fetched. For a caller that stores
+    /// record values past the read or sends them to another thread.
+    pub fn record_shared(&self, ordinal: u64) -> Result<SharedBytes> {
+        let (container, local) = self.locate(ordinal)?;
+        container.record_shared(local)
     }
 
     /// A sibling namespace of this facet as a facet of its own.

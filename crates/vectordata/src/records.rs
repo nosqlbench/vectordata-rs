@@ -68,7 +68,9 @@ use crate::formats::anode::{self, ANode};
 use crate::formats::anode_vernacular::{self, Vernacular};
 
 
-pub use veks_apicore::records::{RecordCodec, RecordContainer, RecordError, RecordFacet, Records, Result};
+pub use veks_apicore::records::{
+    RecordCodec, RecordContainer, RecordError, RecordFacet, Records, Result, SharedBytes, SharedOwner,
+};
 
 
 /// Stage 1 only: the record as the node it says it is.
@@ -86,10 +88,44 @@ impl RecordCodec for Anode {
     }
 }
 
-/// Stages 1 and 2: the record rendered in a human-readable vernacular.
+/// Stages 1 and 2: the record rendered in a packaged vernacular.
 ///
 /// The output is text by construction — `Vernacular` is a rendering,
 /// not a type. A caller wanting a structured value wants [`Serde`].
+///
+/// A vernacular that cannot render a record refuses it: the `shape`
+/// vernacular has no key for a predicate that is not a flat
+/// conjunction, and says so as a decode error.
+///
+/// **A renderer of your own is a codec of your own.** [`RecordCodec`]
+/// is the contract; this is one implementation of it. Decode the
+/// record to its node with [`anode::decode`](crate::formats::anode::decode)
+/// and render the node however your dialect needs — to text, or to
+/// anything else — refusing what it cannot express:
+///
+/// ```
+/// use vectordata::formats::anode::{self, ANode};
+/// use vectordata::formats::pnode::{Comparand, FieldRef, OpType, PNode, PredicateNode};
+/// use vectordata::records::{RecordCodec, RecordError};
+///
+/// /// A comparison with a marker where its value goes.
+/// struct Markers;
+///
+/// impl RecordCodec for Markers {
+///     type Out = String;
+///     fn decode(&self, bytes: &[u8]) -> Result<String, RecordError> {
+///         match anode::decode(bytes).map_err(RecordError::Decode)? {
+///             ANode::PNode(PNode::Predicate(p)) => Ok(format!("{} {} ?", p.field, p.op)),
+///             other => Err(RecordError::Decode(format!("markers cannot express {other}"))),
+///         }
+///     }
+/// }
+///
+/// let predicate = PNode::Predicate(PredicateNode {
+///     field: FieldRef::Named("year".into()), op: OpType::Ge, comparands: vec![Comparand::Int(2001)],
+/// });
+/// assert_eq!(Markers.decode(&predicate.to_bytes_named()).unwrap(), "year >= ?");
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct Text(pub Vernacular);
 
@@ -97,7 +133,7 @@ impl RecordCodec for Text {
     type Out = String;
     fn decode(&self, bytes: &[u8]) -> Result<String> {
         let node = anode::decode(bytes).map_err(RecordError::Decode)?;
-        Ok(anode_vernacular::render(&node, self.0))
+        anode_vernacular::try_render(&node, self.0).map_err(RecordError::Decode)
     }
 }
 
@@ -152,6 +188,25 @@ impl<T: serde::de::DeserializeOwned> RecordCodec for Serde<T> {
 /// because it produces no text.
 pub fn codec_by_name(name: &str) -> Option<Box<dyn RecordCodec<Out = String>>> {
     Vernacular::parse(name).map(|v| Box::new(Text(v)) as Box<dyn RecordCodec<Out = String>>)
+}
+
+/// The names [`codec_by_name`] resolves: every packaged vernacular,
+/// under its canonical name, in a fixed order.
+///
+/// For a system that keeps renderers of its own by name beside these:
+/// to refuse one registered under a packaged name, and to list what is
+/// valid when a name is not. [`codec_by_name`] also accepts a few
+/// unhyphenated spellings (`cqlschema` for `cql-schema`); the canonical
+/// names are the ones listed.
+///
+/// ```
+/// use vectordata::records::{codec_by_name, codec_names};
+/// let names = codec_names();
+/// assert!(names.contains(&"cql") && names.contains(&"shape"));
+/// assert!(names.iter().all(|name| codec_by_name(name).is_some()));
+/// ```
+pub fn codec_names() -> Vec<&'static str> {
+    Vernacular::ALL.iter().map(|v| v.name()).collect()
 }
 
 /// The ordinal index of one slab, read from its tail.
@@ -339,12 +394,16 @@ impl Container {
     /// the page without copying; anything else pays one copy of one
     /// page. The same borrow-where-mapped rule the vector readers use.
     fn page(&self, offset: u64) -> Result<std::borrow::Cow<'_, [u8]>> {
-        // The page's own header states its size (4 bytes at +4).
-        let size = u32::from_le_bytes(
-            self.read(offset + 4, 4)?
-                .try_into()
-                .map_err(|_| RecordError::Container(format!("{}: short page header", self.label)))?,
-        ) as u64;
+        // The page's own header states its size (4 bytes at +4). Read
+        // from the mapping when there is one: a mapped page is served
+        // without copying, and its four header bytes must not be the
+        // one thing that is.
+        let header: [u8; 4] = match self.storage.mmap_slice(offset + 4, 4) {
+            Some(mapped) => mapped.try_into().ok(),
+            None => self.read(offset + 4, 4)?.try_into().ok(),
+        }
+        .ok_or_else(|| RecordError::Container(format!("{}: short page header", self.label)))?;
+        let size = u32::from_le_bytes(header) as u64;
         if let Some(mapped) = self.storage.mmap_slice(offset, size) {
             return Ok(std::borrow::Cow::Borrowed(mapped));
         }
@@ -469,6 +528,25 @@ impl RecordContainer for Container {
 
     fn record(&self, local: u64) -> Result<std::borrow::Cow<'_, [u8]>> {
         Container::record(self, local)
+    }
+
+    /// The record held by the storage itself when it is mapped: the
+    /// mapping is the owner and the handle is a range into it, so
+    /// nothing is copied and nothing is allocated. A record whose page
+    /// had to be fetched is owned by the buffer it was copied into.
+    fn record_shared(&self, local: u64) -> Result<SharedBytes> {
+        match Container::record(self, local)? {
+            std::borrow::Cow::Borrowed(record) => {
+                let offset = self.storage.offset_of(record).ok_or_else(|| {
+                    RecordError::Container(format!(
+                        "{}: record {local} is borrowed from somewhere other than this facet's mapping",
+                        self.label
+                    ))
+                })?;
+                Ok(SharedBytes::new(self.storage.clone(), offset, record.len()))
+            }
+            std::borrow::Cow::Owned(record) => Ok(SharedBytes::from_vec(record)),
+        }
     }
 
     fn namespaced(&self, name: &str) -> Box<dyn RecordContainer> {
