@@ -2642,7 +2642,7 @@ const ALL_COMMANDS: &[&str] = &[
     "generate sketch", "generate dataset-log-jsonl",
     "generate variables-json", "generate vectors",
     // merkle
-    "merkle create", "merkle diff", "merkle path", "merkle spoilbits",
+    "merkle compare", "merkle create", "merkle diff", "merkle path", "merkle spoilbits",
     "merkle spoilchunks", "merkle summary", "merkle treeview", "merkle verify",
     // query
     "query json", "query records",

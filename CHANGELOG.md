@@ -4,6 +4,20 @@
 
 ### Added
 
+- **`veks merkle compare --left <dir> --right <dir>`** compares two
+  directory hierarchies by their merkle trees, file for file by path
+  relative to each root. A file is compared when either side holds a
+  `.mref` (reference tree) or a `.mrkl` (verification state) for it,
+  and each pair of trees is compared from the root hash down into the
+  subtrees that differ. It reports the files that are identical, those
+  whose chunks differ (how many, and which index ranges), those of a
+  different shape, and trees that are inconsistent or unreadable. A
+  tree on one side only is flagged, with whether the other side has the
+  file. A `.mrkl` that leaves chunks unverified is reported, as is a
+  side whose `.mref` and `.mrkl` disagree. Files with no tree on either
+  side are counted, not compared; `--generate` writes the missing
+  `.mref` files first, at the other side's chunk size, and compares
+  those too. Without `--generate` only merkle files are read.
 - **Crate `veks-cluster`: k-means codebook trainers.** `emeans` is
   e-means — mini-batch k-means with an exponential moving average of
   each cluster's mass and position, a cosine-annealed step, a batch

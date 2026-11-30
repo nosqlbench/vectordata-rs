@@ -72,6 +72,7 @@ Every command with a working example run against the
 |---------|-------------|
 | [merkle summary](./merkle-summary.md) | Merkle tree file summary |
 | [merkle create](./merkle-create.md) | Generate merkle hash trees |
+| [merkle compare](./merkle-compare.md) | Compare two directory hierarchies by their merkle trees |
 
 ## Pipeline Control
 

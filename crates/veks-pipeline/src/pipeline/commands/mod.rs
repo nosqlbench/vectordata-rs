@@ -234,6 +234,7 @@ pub fn register_all(registry: &mut CommandRegistry) {
     registry.register("generate vvec-index", vvec_index::factory);
 
     // ── merkle ───────────────────────────────────────────────────────
+    registry.register("merkle compare", merkle::compare_factory);
     registry.register("merkle create", merkle::create_factory);
     registry.register("merkle diff", merkle::diff_factory);
     registry.register("merkle path", merkle::path_factory);

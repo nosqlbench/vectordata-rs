@@ -11,6 +11,7 @@
 //!
 //! Equivalent to the Java `CMD_merkle_create` and `CMD_merkle_verify` commands.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -430,6 +431,12 @@ impl MerkleTree {
     fn from_bytes(data: &[u8]) -> Result<Self, String> {
         let mref = vectordata::merkle::MerkleRef::from_bytes(data)
             .map_err(|e| format!("invalid mref: {}", e))?;
+        Self::from_merkle_ref(&mref)
+    }
+
+    /// The tree a reference holds — one read from a `.mref`, or the one
+    /// a `.mrkl` verification state carries.
+    fn from_merkle_ref(mref: &vectordata::merkle::MerkleRef) -> Result<Self, String> {
         let chunk_size = mref.shape().chunk_size as usize;
         if chunk_size == 0 || !chunk_size.is_power_of_two() {
             return Err(format!(
@@ -662,8 +669,8 @@ byte ranges rather than requiring a full file re-download.
                 rel_name, format_bytes(file_size), total_chunks,
             ));
 
-            let f = match std::fs::File::open(file) {
-                Ok(f) => f,
+            let tree = match build_tree(file, chunk_size, hash_threads, &ctx.ui, &rel_name) {
+                Ok(t) => t,
                 Err(e) => {
                     ctx.ui.log(&format!("    ERROR: {}", e));
                     files_done += 1;
@@ -671,27 +678,6 @@ byte ranges rather than requiring a full file re-download.
                     continue;
                 }
             };
-
-            // Inner progress: chunks within this file.
-            // Wrap the progress bar in a Mutex only because `chunk_pb`
-            // isn't `Send + Sync` on its own — the atomic counter
-            // inside `from_file_parallel` is the hot path; the mutex
-            // here just serialises the bar update, which is cheap.
-            let chunk_pb = ctx.ui.bar_with_unit(total_chunks as u64, &rel_name, "chunks");
-            let chunk_pb_ref = &chunk_pb;
-            let tree = match MerkleTree::from_file_parallel(&f, file_size, chunk_size, hash_threads, |done| {
-                chunk_pb_ref.set_position(done);
-            }) {
-                Ok(t) => t,
-                Err(e) => {
-                    chunk_pb.finish();
-                    ctx.ui.log(&format!("    ERROR hashing: {}", e));
-                    files_done += 1;
-                    files_pb.set_position(files_done);
-                    continue;
-                }
-            };
-            chunk_pb.finish();
 
             if let Err(e) = std::fs::write(&mref, tree.to_bytes()) {
                 ctx.ui.log(&format!("    ERROR writing mref: {}", e));
@@ -1236,6 +1222,730 @@ chunks or spread across the file.
                 extended_description: None,
                         role: OptionRole::Input,
         },
+        ]
+    }
+}
+
+// -- Merkle Compare command --------------------------------------------------
+
+/// Extension of a merkle verification state: the reference tree's
+/// hashes with a bit for each chunk a local copy has been checked
+/// against, as a cache keeps beside a file it is still fetching.
+const MRKL_EXT: &str = "mrkl";
+
+/// One of the two hierarchies a comparison is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The hierarchy named by `left`.
+    Left,
+    /// The hierarchy named by `right`.
+    Right,
+}
+
+impl std::fmt::Display for Side {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Side::Left => "left",
+            Side::Right => "right",
+        })
+    }
+}
+
+/// How the trees of one file compare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeDifference {
+    /// The trees describe files of different geometry — chunk size,
+    /// content size or chunk count — so their chunks do not correspond.
+    Shape {
+        /// `(chunk size, content size, chunk count)` of the first tree.
+        left: (usize, u64, usize),
+        /// `(chunk size, content size, chunk count)` of the second.
+        right: (usize, u64, usize),
+    },
+    /// Same geometry, different content: the chunks whose hashes differ,
+    /// found by descending from the root into the subtrees that differ.
+    Chunks {
+        /// Indices of the chunks that differ, ascending.
+        differing: Vec<usize>,
+        /// Chunks in the file.
+        total: usize,
+        /// Chunk size in bytes.
+        chunk_size: usize,
+    },
+    /// The trees differ at nodes whose children agree, or agree at the
+    /// root and differ beneath it: one of them is not the tree of its
+    /// own leaves.
+    Inconsistent {
+        /// Nodes that differ with nothing beneath them to account for it.
+        nodes: usize,
+    },
+    /// A merkle file could not be read as a tree, or a tree that was to
+    /// be generated could not be.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for TreeDifference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TreeDifference::Shape { left, right } => write!(
+                f,
+                "different shape: chunk size {} vs {}, content size {} vs {}, chunks {} vs {}",
+                left.0, right.0, left.1, right.1, left.2, right.2
+            ),
+            TreeDifference::Chunks { differing, total, chunk_size } => write!(
+                f,
+                "different chunks: {} of {} ({} each): {}",
+                differing.len(),
+                total,
+                format_bytes(*chunk_size as u64),
+                chunk_runs(differing, 8)
+            ),
+            TreeDifference::Inconsistent { nodes } => {
+                write!(f, "inconsistent: {nodes} node(s) differ where their children agree")
+            }
+            TreeDifference::Unreadable(e) => write!(f, "unreadable: {e}"),
+        }
+    }
+}
+
+/// A file whose tree only one hierarchy holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneSided {
+    /// The file, relative to its root.
+    pub path: String,
+    /// Whether the other hierarchy holds the file itself, without a
+    /// tree — one that generating would build — or has no such file.
+    pub other_has_file: bool,
+}
+
+/// A side whose tree for a file is a verification state (`.mrkl`) that
+/// does not vouch for every chunk: the hashes say what the file is to
+/// be, and only the verified chunks are known to be that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unverified {
+    /// The file, relative to its root.
+    pub path: String,
+    /// The hierarchy whose state is incomplete.
+    pub side: Side,
+    /// Chunks the state records as verified.
+    pub verified: usize,
+    /// Chunks in the file.
+    pub total: usize,
+}
+
+/// The comparison of two directory hierarchies by their merkle trees,
+/// file for file by path relative to each root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HierarchyComparison {
+    /// Files with a tree under both roots, equal node for node.
+    pub identical: Vec<String>,
+    /// Files with a tree under both roots that differ, each with how.
+    pub different: Vec<(String, TreeDifference)>,
+    /// Files only the left root holds a tree for.
+    pub only_left: Vec<OneSided>,
+    /// Files only the right root holds a tree for.
+    pub only_right: Vec<OneSided>,
+    /// Sides whose verification state leaves chunks unverified.
+    pub unverified: Vec<Unverified>,
+    /// Sides holding both a `.mref` and a `.mrkl` for a file whose
+    /// hashes disagree, each with how.
+    pub sidecar_conflicts: Vec<(String, Side, TreeDifference)>,
+    /// Files a tree is made for that have none under either root, and
+    /// so were not compared.
+    pub uncovered: Vec<String>,
+    /// Trees generated for the comparison, by side and file.
+    pub generated: Vec<(Side, String)>,
+}
+
+impl HierarchyComparison {
+    /// Whether the two hierarchies are shown to hold the same content:
+    /// every tree on one side is on the other, equal node for node, no
+    /// side's two merkle files disagree, and no state leaves a chunk
+    /// unverified. Files with no tree on either side were not compared
+    /// and do not enter into it; see [`HierarchyComparison::uncovered`].
+    pub fn is_identical(&self) -> bool {
+        self.different.is_empty()
+            && self.only_left.is_empty()
+            && self.only_right.is_empty()
+            && self.unverified.is_empty()
+            && self.sidecar_conflicts.is_empty()
+    }
+}
+
+/// What a comparison does beyond reading the trees that are there.
+#[derive(Debug, Clone)]
+pub struct CompareOptions {
+    /// Build and write a `.mref` for every file a tree is made for
+    /// that has none on its side, then compare it like any other.
+    pub generate: bool,
+    /// Chunk size of a generated tree when the other side has no tree
+    /// for the file to match.
+    pub chunk_size: usize,
+    /// Hash workers for generating.
+    pub threads: usize,
+}
+
+impl Default for CompareOptions {
+    fn default() -> Self {
+        CompareOptions { generate: false, chunk_size: DEFAULT_CHUNK_SIZE, threads: 1 }
+    }
+}
+
+impl MerkleTree {
+    /// `(chunk size, content size, chunk count)`.
+    fn geometry(&self) -> (usize, u64, usize) {
+        (self.chunk_size, self.file_size, self.leaf_count)
+    }
+
+    /// Compare with `other` from the root down: a subtree whose hash
+    /// agrees is not entered, so the work is proportional to what
+    /// differs, not to the size of the file. `None` when the trees are
+    /// equal node for node.
+    fn difference_from_root(&self, other: &MerkleTree) -> Option<TreeDifference> {
+        if self == other {
+            return None;
+        }
+        if self.geometry() != other.geometry() || self.hashes.len() != other.hashes.len() {
+            return Some(TreeDifference::Shape { left: self.geometry(), right: other.geometry() });
+        }
+        let total = self.hashes.len();
+        let internal = total - self.leaf_count.next_power_of_two().min(total);
+        let mut differing = Vec::new();
+        let mut inconsistent = 0usize;
+        let mut stack = vec![0usize];
+        while let Some(node) = stack.pop() {
+            if node >= internal {
+                differing.push(node - internal);
+                continue;
+            }
+            let entered = stack.len();
+            for child in [2 * node + 2, 2 * node + 1] {
+                if child < total && self.hashes[child] != other.hashes[child] {
+                    stack.push(child);
+                }
+            }
+            if stack.len() == entered {
+                inconsistent += 1;
+            }
+        }
+        if self.hashes[0] == other.hashes[0] {
+            // Equal roots over unequal trees: nothing was entered above.
+            let nodes = self.hashes.iter().zip(&other.hashes).filter(|(a, b)| a != b).count();
+            return Some(TreeDifference::Inconsistent { nodes });
+        }
+        if inconsistent > 0 {
+            return Some(TreeDifference::Inconsistent { nodes: inconsistent });
+        }
+        differing.sort_unstable();
+        Some(TreeDifference::Chunks { differing, total: self.leaf_count, chunk_size: self.chunk_size })
+    }
+}
+
+/// Load the tree a `.mrkl` verification state carries, with how many
+/// of its chunks the state records as verified, and of how many.
+fn load_mrkl(path: &Path) -> Result<(MerkleTree, usize, usize), String> {
+    let state = vectordata::merkle::MerkleState::load(path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let tree = MerkleTree::from_merkle_ref(&state.to_ref())?;
+    Ok((tree, state.valid_count() as usize, state.shape().total_chunks as usize))
+}
+
+/// What one root holds, by forward-slashed path relative to it.
+#[derive(Default)]
+struct HierarchyScan {
+    /// Files with a merkle companion: `(has .mref, has .mrkl)`.
+    trees: BTreeMap<String, (bool, bool)>,
+    /// Every regular file that is not itself a merkle file.
+    files: BTreeSet<String>,
+    /// The files `merkle create` makes a tree for.
+    eligible: BTreeSet<String>,
+}
+
+fn rel_key(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    Some(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
+}
+
+/// Walk `root` in full — every directory is entered, since a
+/// comparison leaves nothing out, and symbolic links are not followed.
+fn scan_hierarchy(root: &Path) -> Result<HierarchyScan, String> {
+    fn walk(root: &Path, dir: &Path, scan: &mut HierarchyScan) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                walk(root, &path, scan)?;
+            } else if kind.is_file()
+                && let Some(rel) = rel_key(root, &path)
+            {
+                if let Some(base) = rel.strip_suffix(".mref") {
+                    scan.trees.entry(base.to_string()).or_default().0 = true;
+                } else if let Some(base) = rel.strip_suffix(".mrkl") {
+                    scan.trees.entry(base.to_string()).or_default().1 = true;
+                } else {
+                    scan.files.insert(rel);
+                }
+            }
+        }
+        Ok(())
+    }
+    if !root.is_dir() {
+        return Err(format!("not a directory: {}", root.display()));
+    }
+    let mut scan = HierarchyScan::default();
+    walk(root, root, &mut scan).map_err(|e| format!("failed to walk {}: {e}", root.display()))?;
+    scan.eligible = collect_eligible_files(root, 0)
+        .iter()
+        .filter_map(|p| rel_key(root, p))
+        .filter(|rel| scan.files.contains(rel))
+        .collect();
+    Ok(scan)
+}
+
+/// `path` with `.ext` appended to its file name.
+fn with_suffix(path: &Path, ext: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
+}
+
+/// The tree one side holds for a file. A `.mref` is the tree compared;
+/// with only a `.mrkl`, the tree it carries is. A `.mrkl` that is
+/// there says how much of the file is verified, and when both are
+/// there they are checked against each other.
+struct SideTree {
+    tree: MerkleTree,
+    /// `(verified, total)` chunks, when the side has a `.mrkl`.
+    state: Option<(usize, usize)>,
+    /// How the side's `.mref` and `.mrkl` differ, when they do.
+    conflict: Option<TreeDifference>,
+}
+
+fn load_side(root: &Path, rel: &str, (has_mref, has_mrkl): (bool, bool)) -> Result<SideTree, String> {
+    let file = root.join(rel);
+    let state = if has_mrkl { Some(load_mrkl(&with_suffix(&file, MRKL_EXT))?) } else { None };
+    match (has_mref, state) {
+        (true, state) => {
+            let tree = load_mref(&with_suffix(&file, MREF_EXT))?;
+            let conflict = state.as_ref().and_then(|(s, _, _)| tree.difference_from_root(s));
+            Ok(SideTree { tree, state: state.map(|(_, v, t)| (v, t)), conflict })
+        }
+        (false, Some((tree, v, t))) => Ok(SideTree { tree, state: Some((v, t)), conflict: None }),
+        (false, None) => Err(format!("no merkle file for {}", file.display())),
+    }
+}
+
+/// Hash `file` into a tree at `chunk_size`, on `threads` workers, with
+/// a chunk progress bar labelled `label`.
+fn build_tree(
+    file: &Path,
+    chunk_size: usize,
+    threads: usize,
+    ui: &veks_core::ui::UiHandle,
+    label: &str,
+) -> Result<MerkleTree, String> {
+    let file_size = std::fs::metadata(file).map_err(|e| e.to_string())?.len();
+    let total_chunks = if file_size == 0 { 1 } else { (file_size as usize).div_ceil(chunk_size) };
+    let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let bar = ui.bar_with_unit(total_chunks as u64, label, "chunks");
+    let bar_ref = &bar;
+    let tree = MerkleTree::from_file_parallel(&f, file_size, chunk_size, threads.max(1), |done| {
+        bar_ref.set_position(done);
+    });
+    bar.finish();
+    tree.map_err(|e| format!("hashing: {e}"))
+}
+
+/// For every file under `root` a tree is made for that has none
+/// there, build one and write its `.mref` — at the chunk size of the
+/// other side's tree for the file when it has one, so the two
+/// correspond. A file that cannot be given a tree is returned with why.
+fn generate_missing(
+    side: Side,
+    root: &Path,
+    scan: &mut HierarchyScan,
+    other_root: &Path,
+    other: &HierarchyScan,
+    opts: &CompareOptions,
+    ui: &veks_core::ui::UiHandle,
+    out: &mut HierarchyComparison,
+) {
+    let missing: Vec<String> = scan.eligible.iter().filter(|rel| !scan.trees.contains_key(*rel)).cloned().collect();
+    for rel in missing {
+        let chunk_size = other
+            .trees
+            .get(&rel)
+            .and_then(|have| load_side(other_root, &rel, *have).ok())
+            .map(|s| s.tree.chunk_size)
+            .unwrap_or(opts.chunk_size);
+        let file = root.join(&rel);
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        ui.log(&format!("  generating {side} tree: {rel} ({}, {} chunks)", format_bytes(size), format_bytes(chunk_size as u64)));
+        let written = build_tree(&file, chunk_size, opts.threads, ui, &format!("{side}: {rel}"))
+            .and_then(|tree| write_mref(&with_suffix(&file, MREF_EXT), &tree));
+        match written {
+            Ok(()) => {
+                scan.trees.insert(rel.clone(), (true, false));
+                out.generated.push((side, rel));
+            }
+            Err(e) => out
+                .different
+                .push((rel, TreeDifference::Unreadable(format!("could not generate the {side} tree: {e}")))),
+        }
+    }
+}
+
+/// Compare two directory hierarchies by their merkle trees. A file is
+/// compared when either root holds a merkle companion for it — a
+/// `.mref` reference tree or a `.mrkl` verification state — and its
+/// two trees are compared from the root hash down. A file with a tree
+/// on one side only is reported as that, with whether the other side
+/// holds the file. With [`CompareOptions::generate`], every file a
+/// tree is made for that lacks one on its side is given one first, so
+/// the comparison covers all of them.
+pub fn compare_hierarchies(
+    left: &Path,
+    right: &Path,
+    opts: &CompareOptions,
+    ui: &veks_core::ui::UiHandle,
+) -> Result<HierarchyComparison, String> {
+    let mut l = scan_hierarchy(left)?;
+    let mut r = scan_hierarchy(right)?;
+    let mut out = HierarchyComparison::default();
+    if opts.generate {
+        generate_missing(Side::Left, left, &mut l, right, &r, opts, ui, &mut out);
+        generate_missing(Side::Right, right, &mut r, left, &l, opts, ui, &mut out);
+    }
+    let failed: BTreeSet<String> = out.different.iter().map(|(rel, _)| rel.clone()).collect();
+    let paths: BTreeSet<&String> = l.trees.keys().chain(r.trees.keys()).collect();
+    out.uncovered = l.eligible.union(&r.eligible).filter(|rel| !paths.contains(rel)).cloned().collect();
+
+    let bar = ui.bar_with_unit(paths.len() as u64, "trees compared", "trees");
+    for (done, rel) in paths.iter().enumerate() {
+        let rel = (*rel).clone();
+        bar.set_position(done as u64 + 1);
+        if failed.contains(&rel) {
+            continue;
+        }
+        let mut side = |which: Side, root: &Path, have: Option<&(bool, bool)>| -> Option<Result<MerkleTree, String>> {
+            let have = have?;
+            Some(load_side(root, &rel, *have).map(|s| {
+                if let Some(conflict) = s.conflict {
+                    out.sidecar_conflicts.push((rel.clone(), which, conflict));
+                }
+                if let Some((verified, total)) = s.state
+                    && verified < total
+                {
+                    out.unverified.push(Unverified { path: rel.clone(), side: which, verified, total });
+                }
+                s.tree
+            }))
+        };
+        let a = side(Side::Left, left, l.trees.get(&rel));
+        let b = side(Side::Right, right, r.trees.get(&rel));
+        match (a, b) {
+            (Some(Ok(a)), Some(Ok(b))) => match a.difference_from_root(&b) {
+                None => out.identical.push(rel),
+                Some(d) => out.different.push((rel, d)),
+            },
+            (Some(Err(e)), _) | (_, Some(Err(e))) => out.different.push((rel, TreeDifference::Unreadable(e))),
+            (Some(Ok(_)), None) => {
+                let other_has_file = r.files.contains(&rel);
+                out.only_left.push(OneSided { path: rel, other_has_file });
+            }
+            (None, Some(Ok(_))) => {
+                let other_has_file = l.files.contains(&rel);
+                out.only_right.push(OneSided { path: rel, other_has_file });
+            }
+            (None, None) => unreachable!("every path came from one of the two scans"),
+        }
+    }
+    bar.finish();
+    Ok(out)
+}
+
+/// Runs of consecutive chunk indices, as `first-last` or `n`, at most
+/// `limit` of them.
+fn chunk_runs(chunks: &[usize], limit: usize) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &c in chunks {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == c => *last = c,
+            _ => runs.push((c, c)),
+        }
+    }
+    let shown: Vec<String> = runs
+        .iter()
+        .take(limit)
+        .map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") })
+        .collect();
+    let more = runs.len().saturating_sub(limit);
+    if more > 0 { format!("{} … and {more} more run(s)", shown.join(", ")) } else { shown.join(", ") }
+}
+
+/// Pipeline command: compare two directory hierarchies by their merkle trees.
+pub struct MerkleCompareOp;
+
+/// Creates a boxed `MerkleCompareOp` for command registration.
+pub fn compare_factory() -> Box<dyn CommandOp> {
+    Box::new(MerkleCompareOp)
+}
+
+impl CommandOp for MerkleCompareOp {
+    fn command_path(&self) -> &str {
+        "merkle compare"
+    }
+
+    fn category(&self) -> &'static dyn veks_completion::CategoryTag {
+        &crate::pipeline::command::CAT_MERKLE
+    }
+
+    fn level(&self) -> &'static dyn veks_completion::LevelTag { &crate::pipeline::command::LVL_PRIMARY }
+
+    fn command_doc(&self) -> CommandDoc {
+        let options = self.describe_options();
+        CommandDoc {
+            summary: "Compare two directory hierarchies by their Merkle trees".into(),
+            body: format!(
+                r#"# merkle compare
+
+Compare two directory hierarchies by their Merkle trees.
+
+## Description
+
+Takes two directory roots and compares, file for file by path relative
+to each root, the Merkle trees found beside the files. It reports the
+files whose trees are identical, those that differ and how, and those
+only one side holds a tree for. Without `generate` only merkle files
+are read: the data they describe is not opened, so two terabyte-scale
+datasets compare in the time it takes to read their trees.
+
+## Which Files Are Compared
+
+A file is compared when either root holds a merkle companion for it:
+
+- `<file>.mref`, a reference tree: the hashes of the file's chunks, as
+  published beside it;
+- `<file>.mrkl`, a verification state: the same hashes with a bit for
+  each chunk a local copy has been checked against, as a cache keeps
+  beside a file it is still fetching.
+
+Where a side has a `.mref`, that is the tree compared; with only a
+`.mrkl`, the tree it carries is. A `.mrkl` that does not record every
+chunk as verified is reported as unverified, since its hashes say what
+the file is to be and only the verified chunks are known to be that.
+A side holding both, with hashes that disagree, is reported too.
+
+A file with a tree on one side only is reported as that, with whether
+the other side holds the file without a tree or has no such file. A
+file with no tree on either side is not compared; the count of those
+that `merkle create` would make a tree for is reported.
+
+With `generate`, every such file is first given a `.mref` on each side
+that lacks one, written beside the file, and is then compared like any
+other. A generated tree takes the chunk size of the other side's tree
+for the file when there is one, and `chunk-size` otherwise. This reads
+the files it generates for, in full.
+
+## How Trees Are Compared
+
+Both roots are walked in full; no directory is skipped and symbolic
+links are not followed. Each pair of trees is compared from the root
+hash down, entering only the subtrees whose hashes differ, which ends
+at the chunks that differ. A pair is reported as one of:
+
+- identical: equal node for node;
+- different chunks: the same geometry and different content, with the
+  count and index ranges of the chunks that differ;
+- different shape: a different chunk size, content size or chunk
+  count, so the chunks do not correspond;
+- inconsistent: the trees differ where their children agree, so one
+  of them is not the tree of its own leaves;
+- unreadable: a merkle file is not one, or a tree could not be
+  generated.
+
+The result is OK when every tree on one side is on the other and
+equal, no state leaves a chunk unverified, and no side's two merkle
+files disagree; it is a warning otherwise.
+
+## Data Preparation Role
+
+`merkle compare` answers whether two copies of a dataset hold the same
+content without reading the content: a local copy against a mirror of
+what is published, or a copy whose trees were regenerated against the
+trees it was published with. Equal trees mean equal data, chunk for
+chunk; unequal ones name the files and the byte ranges to look at.
+
+## Options
+
+{}"#,
+                render_options_table(&options)
+            ),
+        }
+    }
+
+    fn describe_resources(&self) -> Vec<ResourceDesc> {
+        vec![
+            ResourceDesc { name: "threads".into(), description: "Parallel SHA-256 hash workers, when generating".into(), adjustable: true },
+            ResourceDesc { name: "readahead".into(), description: "Read prefetch for merkle files and generated trees".into(), adjustable: false },
+        ]
+    }
+
+    fn execute(&mut self, options: &Options, ctx: &mut StreamContext) -> CommandResult {
+        let start = Instant::now();
+        let left_str = match options.require("left") {
+            Ok(s) => s,
+            Err(e) => return error_result(e, start),
+        };
+        let right_str = match options.require("right") {
+            Ok(s) => s,
+            Err(e) => return error_result(e, start),
+        };
+        let left = resolve_path(left_str, &ctx.workspace);
+        let right = resolve_path(right_str, &ctx.workspace);
+        let chunk_size: usize = match options.get("chunk-size").map(str::parse).transpose() {
+            Ok(c) => c.unwrap_or(DEFAULT_CHUNK_SIZE),
+            Err(_) => return error_result("chunk-size must be an integer".to_string(), start),
+        };
+        if chunk_size == 0 || !chunk_size.is_power_of_two() {
+            return error_result(format!("chunk-size must be a positive power of 2, got {chunk_size}"), start);
+        }
+        let opts = CompareOptions {
+            generate: options.get("generate") == Some("true"),
+            chunk_size,
+            threads: ctx.governor.current_or("threads", ctx.threads as u64).max(1) as usize,
+        };
+
+        ctx.ui.log("MERKLE HIERARCHY COMPARISON");
+        ctx.ui.log("===========================");
+        ctx.ui.log(&format!("Left:  {}", left.display()));
+        ctx.ui.log(&format!("Right: {}", right.display()));
+        ctx.ui.log(&format!(
+            "Mode:  {}",
+            if opts.generate {
+                "generate — files without a tree are given one, then compared"
+            } else {
+                "existing trees only — files with a .mref or .mrkl on either side"
+            }
+        ));
+        ctx.ui.log("");
+
+        let cmp = match compare_hierarchies(&left, &right, &opts, &ctx.ui) {
+            Ok(c) => c,
+            Err(e) => return error_result(e, start),
+        };
+
+        for (side, rel) in &cmp.generated {
+            ctx.ui.log(&format!("  generated ({side}):  {rel}.{MREF_EXT}"));
+        }
+        for (label, list, other) in [("left", &cmp.only_left, "right"), ("right", &cmp.only_right, "left")] {
+            for one in list {
+                ctx.ui.log(&format!(
+                    "  only in {label}: {} — {}",
+                    one.path,
+                    if one.other_has_file {
+                        format!("{other} has the file and no tree")
+                    } else {
+                        format!("{other} has no such file")
+                    }
+                ));
+            }
+        }
+        for (rel, how) in &cmp.different {
+            ctx.ui.log(&format!("  {rel} — {how}"));
+        }
+        for (rel, side, how) in &cmp.sidecar_conflicts {
+            ctx.ui.log(&format!("  {rel} — the {side} .mref and .mrkl disagree: {how}"));
+        }
+        for u in &cmp.unverified {
+            ctx.ui.log(&format!(
+                "  {} — the {} .mrkl vouches for {} of {} chunks",
+                u.path, u.side, u.verified, u.total
+            ));
+        }
+        if !cmp.uncovered.is_empty() {
+            ctx.ui.log(&format!(
+                "  {} file(s) have no tree on either side and were not compared; `generate` builds them:",
+                cmp.uncovered.len()
+            ));
+            for rel in cmp.uncovered.iter().take(20) {
+                ctx.ui.log(&format!("    {rel}"));
+            }
+            if cmp.uncovered.len() > 20 {
+                ctx.ui.log(&format!("    ... and {} more", cmp.uncovered.len() - 20));
+            }
+        }
+        ctx.ui.log("");
+        let message = format!(
+            "merkle compare: {} identical, {} different, {} only in left, {} only in right, {} unverified, {} with disagreeing merkle files, {} not compared, {} generated",
+            cmp.identical.len(),
+            cmp.different.len(),
+            cmp.only_left.len(),
+            cmp.only_right.len(),
+            cmp.unverified.len(),
+            cmp.sidecar_conflicts.len(),
+            cmp.uncovered.len(),
+            cmp.generated.len(),
+        );
+        ctx.ui.log(&message);
+        if cmp.is_identical() {
+            ctx.ui.log("Every tree on one side is on the other, and equal.");
+        }
+        CommandResult {
+            status: if cmp.is_identical() { Status::Ok } else { Status::Warning },
+            message,
+            produced: cmp
+                .generated
+                .iter()
+                .map(|(side, rel)| {
+                    let root = if *side == Side::Left { &left } else { &right };
+                    with_suffix(&root.join(rel), MREF_EXT)
+                })
+                .collect(),
+            elapsed: start.elapsed(),
+        }
+    }
+
+    fn describe_options(&self) -> Vec<OptionDesc> {
+        vec![
+            OptionDesc {
+                name: "left".to_string(),
+                type_name: "Path".to_string(),
+                required: true,
+                default: None,
+                description: "First directory root".to_string(),
+                extended_description: None,
+                role: OptionRole::Input,
+            },
+            OptionDesc {
+                name: "right".to_string(),
+                type_name: "Path".to_string(),
+                required: true,
+                default: None,
+                description: "Second directory root".to_string(),
+                extended_description: None,
+                role: OptionRole::Input,
+            },
+            OptionDesc {
+                name: "generate".to_string(),
+                type_name: "bool".to_string(),
+                required: false,
+                default: Some("false".to_string()),
+                description: "Write a .mref for every file lacking a tree on its side, then compare those too".to_string(),
+                extended_description: None,
+                role: OptionRole::Config,
+            },
+            OptionDesc {
+                name: "chunk-size".to_string(),
+                type_name: "int".to_string(),
+                required: false,
+                default: Some("1048576".to_string()),
+                description: "Chunk size of a generated tree when the other side has none to match (power of 2)".to_string(),
+                extended_description: None,
+                role: OptionRole::Config,
+            },
         ]
     }
 }
@@ -2928,5 +3638,280 @@ mod tests {
 
         let corrupted = std::fs::read(&data_path).unwrap();
         assert_ne!(data, corrupted, "data should be corrupted");
+    }
+
+    /// Two hierarchies for the comparison tests: `left` and `right`
+    /// under `ws`, each holding `a.dat` and `deep/er/b.dat` with trees
+    /// at 8-byte chunks, the same on both sides.
+    fn twin_hierarchies(ws: &Path, ctx: &mut StreamContext) -> (PathBuf, PathBuf) {
+        let (left, right) = (ws.join("left"), ws.join("right"));
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("deep/er")).unwrap();
+            std::fs::write(root.join("a.dat"), b"the first file, sixty-four bytes of content, the same both sides.").unwrap();
+            std::fs::write(root.join("deep/er/b.dat"), b"the second file, nested two directories down, same both sides.").unwrap();
+            retree(root, 8, ctx);
+        }
+        (left, right)
+    }
+
+    /// Regenerate every tree under `root` at `chunk` bytes a chunk.
+    fn retree(root: &Path, chunk: usize, ctx: &mut StreamContext) {
+        let mut opts = Options::new();
+        opts.set("source", root.to_string_lossy().to_string());
+        opts.set("chunk-size", chunk.to_string());
+        opts.set("min-size", "0");
+        opts.set("force", "true");
+        assert_eq!(MerkleCreateOp.execute(&opts, ctx).status, Status::Ok);
+    }
+
+    fn compare(left: &Path, right: &Path, ctx: &mut StreamContext) -> CommandResult {
+        let mut opts = Options::new();
+        opts.set("left", left.to_string_lossy().to_string());
+        opts.set("right", right.to_string_lossy().to_string());
+        MerkleCompareOp.execute(&opts, ctx)
+    }
+
+    fn existing(left: &Path, right: &Path, ctx: &StreamContext) -> HierarchyComparison {
+        compare_hierarchies(left, right, &CompareOptions::default(), &ctx.ui).unwrap()
+    }
+
+    /// Replace `file`'s `.mref` with a `.mrkl` of the same tree that
+    /// records the first `verified` chunks as verified.
+    fn as_state(file: &Path, verified: u32, keep_mref: bool) {
+        let mref = with_suffix(file, MREF_EXT);
+        let reference = vectordata::merkle::MerkleRef::load(&mref).unwrap();
+        let state = vectordata::merkle::MerkleState::from_ref(&reference);
+        for chunk in 0..verified {
+            state.mark_valid(chunk);
+        }
+        state.save(&with_suffix(file, MRKL_EXT)).unwrap();
+        if !keep_mref {
+            std::fs::remove_file(mref).unwrap();
+        }
+    }
+
+    /// **Two hierarchies with the same data compare as identical**, tree
+    /// for tree at every depth, whichever side is named first.
+    #[test]
+    fn merkle_compare_finds_equal_hierarchies_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+
+        let cmp = existing(&left, &right, &ctx);
+        assert!(cmp.is_identical(), "{cmp:?}");
+        assert_eq!(cmp.identical, vec!["a.dat".to_string(), "deep/er/b.dat".to_string()]);
+        assert!(cmp.uncovered.is_empty() && cmp.generated.is_empty(), "{cmp:?}");
+
+        let result = compare(&right, &left, &mut ctx);
+        assert_eq!(result.status, Status::Ok, "{}", result.message);
+        assert!(result.message.contains("2 identical, 0 different, 0 only in left, 0 only in right"), "{}", result.message);
+    }
+
+    /// **A changed chunk is found by descending from the root**, in the
+    /// nested file it is in and nowhere else, and the chunks named are
+    /// the ones a leaf-by-leaf scan finds.
+    #[test]
+    fn merkle_compare_names_the_chunks_that_differ() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+        // Same length, bytes 16..24 and 40..48 changed: chunks 2 and 5.
+        let mut data = std::fs::read(right.join("deep/er/b.dat")).unwrap();
+        data[17] ^= 0xff;
+        data[44] ^= 0xff;
+        std::fs::write(right.join("deep/er/b.dat"), &data).unwrap();
+        retree(&right, 8, &mut ctx);
+
+        let cmp = existing(&left, &right, &ctx);
+        assert_eq!(cmp.identical, vec!["a.dat".to_string()]);
+        assert!(cmp.only_left.is_empty() && cmp.only_right.is_empty(), "{cmp:?}");
+        let (rel, how) = &cmp.different[0];
+        assert_eq!(rel, "deep/er/b.dat");
+        let a = load_mref(&left.join("deep/er/b.dat.mref")).unwrap();
+        let b = load_mref(&right.join("deep/er/b.dat.mref")).unwrap();
+        match how {
+            TreeDifference::Chunks { differing, total, chunk_size } => {
+                assert_eq!(differing, &vec![2, 5]);
+                assert_eq!(differing, &a.find_mismatches(&b), "the descent and the leaf scan agree");
+                assert_eq!((*total, *chunk_size), (a.leaf_count, 8));
+            }
+            other => panic!("expected differing chunks, got {other:?}"),
+        }
+
+        let result = compare(&left, &right, &mut ctx);
+        assert_eq!(result.status, Status::Warning);
+        assert!(result.message.contains("1 identical, 1 different"), "{}", result.message);
+    }
+
+    /// **A tree on one side only is flagged, and says what the other
+    /// side has**: the file without a tree, or no such file. A tree of
+    /// another geometry and a file that is not a tree are each reported
+    /// as what they are, and nothing in a hidden directory is skipped.
+    #[test]
+    fn merkle_compare_reports_one_sided_reshaped_and_unreadable_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+        // Right: a.dat's tree at another chunk size; b's tree gone, its
+        // file kept; a tree, with no file, that the left lacks
+        // entirely; and, in a hidden directory, a non-tree on both sides.
+        let mut opts = Options::new();
+        opts.set("source", right.join("a.dat").to_string_lossy().to_string());
+        opts.set("chunk-size", "16");
+        opts.set("min-size", "0");
+        opts.set("force", "true");
+        assert_eq!(MerkleCreateOp.execute(&opts, &mut ctx).status, Status::Ok);
+        std::fs::remove_file(right.join("deep/er/b.dat.mref")).unwrap();
+        std::fs::copy(left.join("a.dat.mref"), right.join("deep/extra.dat.mref")).unwrap();
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join(".hidden")).unwrap();
+            std::fs::write(root.join(".hidden/junk.mref"), b"not a tree").unwrap();
+        }
+
+        let cmp = existing(&left, &right, &ctx);
+        assert!(cmp.identical.is_empty(), "{cmp:?}");
+        assert_eq!(cmp.only_left, vec![OneSided { path: "deep/er/b.dat".into(), other_has_file: true }]);
+        assert_eq!(cmp.only_right, vec![OneSided { path: "deep/extra.dat".into(), other_has_file: false }]);
+        let by_path: BTreeMap<_, _> = cmp.different.iter().cloned().collect();
+        assert!(matches!(by_path.get(".hidden/junk"), Some(TreeDifference::Unreadable(_))), "{by_path:?}");
+        match by_path.get("a.dat") {
+            Some(TreeDifference::Shape { left, right }) => assert_eq!((left.0, right.0), (8, 16)),
+            other => panic!("expected a shape difference, got {other:?}"),
+        }
+        assert_eq!(compare(&left, &right, &mut ctx).status, Status::Warning);
+    }
+
+    /// **A tree that is not the tree of its own leaves is called
+    /// inconsistent**, not different content: the leaves agree, so no
+    /// chunk differs, and the root says otherwise.
+    #[test]
+    fn merkle_compare_calls_a_tree_with_a_spoiled_node_inconsistent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+        let mref = right.join("a.dat.mref");
+        let mut tree = load_mref(&mref).unwrap();
+        tree.hashes[0][0] ^= 0xff;
+        write_mref(&mref, &tree).unwrap();
+
+        let cmp = existing(&left, &right, &ctx);
+        assert_eq!(cmp.different, vec![("a.dat".to_string(), TreeDifference::Inconsistent { nodes: 1 })]);
+    }
+
+    /// **A `.mrkl` is compared by the tree it carries, and is held to
+    /// what it has verified.** A complete state on one side against a
+    /// reference on the other is identical. A state that vouches for
+    /// some of the chunks carries the same hashes — the tree still
+    /// compares equal — and is reported as unverified, so the
+    /// hierarchies are not called identical on the strength of hashes
+    /// no local byte was checked against.
+    #[test]
+    fn merkle_compare_reads_a_state_file_and_holds_it_to_what_it_verified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+        let chunks = load_mref(&right.join("a.dat.mref")).unwrap().leaf_count as u32;
+        as_state(&right.join("a.dat"), chunks, false);
+
+        let cmp = existing(&left, &right, &ctx);
+        assert!(cmp.is_identical(), "a complete state vouches for the whole file: {cmp:?}");
+        assert_eq!(cmp.identical.len(), 2);
+
+        as_state(&left.join("deep/er/b.dat"), 3, false);
+        let cmp = existing(&left, &right, &ctx);
+        assert_eq!(cmp.identical.len(), 2, "the hashes a partial state carries still compare: {cmp:?}");
+        let total = load_mref(&right.join("deep/er/b.dat.mref")).unwrap().leaf_count;
+        assert_eq!(
+            cmp.unverified,
+            vec![Unverified { path: "deep/er/b.dat".into(), side: Side::Left, verified: 3, total }]
+        );
+        assert!(!cmp.is_identical());
+        let result = compare(&left, &right, &mut ctx);
+        assert_eq!(result.status, Status::Warning);
+        assert!(result.message.contains("1 unverified"), "{}", result.message);
+    }
+
+    /// **A side whose `.mref` and `.mrkl` disagree is reported**: the
+    /// reference is the tree compared, and the state beside it carrying
+    /// other hashes is a finding of its own.
+    #[test]
+    fn merkle_compare_reports_a_side_whose_two_merkle_files_disagree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+        let chunks = load_mref(&right.join("a.dat.mref")).unwrap().leaf_count as u32;
+        as_state(&right.join("a.dat"), chunks, true);
+        assert!(existing(&left, &right, &ctx).is_identical(), "a state agreeing with its reference is no finding");
+
+        // The file changes and its reference is rebuilt; the state is stale.
+        let mut data = std::fs::read(right.join("a.dat")).unwrap();
+        data[0] ^= 0xff;
+        std::fs::write(right.join("a.dat"), &data).unwrap();
+        retree(&right, 8, &mut ctx);
+        let cmp = existing(&left, &right, &ctx);
+        assert_eq!(cmp.sidecar_conflicts.len(), 1, "{cmp:?}");
+        let (rel, side, how) = &cmp.sidecar_conflicts[0];
+        assert_eq!((rel.as_str(), *side), ("a.dat", Side::Right));
+        assert!(matches!(how, TreeDifference::Chunks { differing, .. } if differing == &vec![0]), "{how:?}");
+    }
+
+    /// **Without `generate`, only files with a merkle companion are
+    /// compared, and the rest are counted, not passed over in silence.
+    /// With it, every file a tree is made for is given one and
+    /// compared**, at the chunk size of the other side's tree, and the
+    /// difference the missing tree was hiding is found.
+    #[test]
+    fn merkle_compare_generates_the_missing_trees_when_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, right) = twin_hierarchies(tmp.path(), &mut ctx);
+        // A file with no tree on either side, differing between them,
+        // and a tree missing on the right for a file that is the same.
+        std::fs::write(left.join("deep/c.dat"), b"no tree on either side: left ").unwrap();
+        std::fs::write(right.join("deep/c.dat"), b"no tree on either side: right").unwrap();
+        std::fs::remove_file(right.join("a.dat.mref")).unwrap();
+
+        let cmp = existing(&left, &right, &ctx);
+        assert_eq!(cmp.uncovered, vec!["deep/c.dat".to_string()]);
+        assert_eq!(cmp.only_left, vec![OneSided { path: "a.dat".into(), other_has_file: true }]);
+        assert!(cmp.generated.is_empty());
+        assert!(!right.join("a.dat.mref").exists() && !left.join("deep/c.dat.mref").exists(), "nothing is written unasked");
+
+        let opts = CompareOptions { generate: true, chunk_size: 16, threads: 2 };
+        let cmp = compare_hierarchies(&left, &right, &opts, &ctx.ui).unwrap();
+        assert_eq!(
+            cmp.generated,
+            vec![
+                (Side::Left, "deep/c.dat".to_string()),
+                (Side::Right, "a.dat".to_string()),
+                (Side::Right, "deep/c.dat".to_string()),
+            ]
+        );
+        assert!(cmp.uncovered.is_empty() && cmp.only_left.is_empty() && cmp.only_right.is_empty(), "{cmp:?}");
+        assert_eq!(cmp.identical, vec!["a.dat".to_string(), "deep/er/b.dat".to_string()]);
+        assert_eq!(load_mref(&right.join("a.dat.mref")).unwrap().chunk_size, 8, "matched to the left tree, not the option");
+        assert_eq!(load_mref(&left.join("deep/c.dat.mref")).unwrap().chunk_size, 16, "no tree to match: the option's size");
+        assert!(
+            matches!(&cmp.different[..], [(rel, TreeDifference::Chunks { differing, .. })] if rel == "deep/c.dat" && differing == &vec![1]),
+            "{:?}",
+            cmp.different
+        );
+
+        // A second run has nothing left to generate and finds the same.
+        let again = compare_hierarchies(&left, &right, &opts, &ctx.ui).unwrap();
+        assert!(again.generated.is_empty());
+        assert_eq!((again.identical, again.different), (cmp.identical, cmp.different));
+    }
+
+    /// A root that is not a directory is an error, not an empty side.
+    #[test]
+    fn merkle_compare_refuses_a_root_that_is_not_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(tmp.path());
+        let (left, _) = twin_hierarchies(tmp.path(), &mut ctx);
+        let result = compare(&left, &tmp.path().join("absent"), &mut ctx);
+        assert_eq!(result.status, Status::Error);
+        assert!(result.message.contains("not a directory"), "{}", result.message);
     }
 }
