@@ -79,6 +79,7 @@ pub mod knn_compare;
 pub mod gen_derive;
 pub mod gen_extract;
 pub mod gen_metadata;
+pub mod gen_metadata_layout;
 pub mod gen_from_model;
 pub mod gen_passages;
 pub mod gen_predicate_keys;
@@ -221,6 +222,7 @@ pub fn register_all(registry: &mut CommandRegistry) {
     registry.register("generate embed", gen_embed::factory);
     registry.register("generate from-model", gen_from_model::factory);
     registry.register("generate metadata", gen_metadata::factory);
+    registry.register("generate metadata-layout", gen_metadata_layout::factory);
     registry.register("generate passages", gen_passages::factory);
     registry.register("generate predicates", gen_predicates::factory);
     registry.register("generate simple-predicates", gen_simple_predicates::factory);

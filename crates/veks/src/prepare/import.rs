@@ -1641,6 +1641,32 @@ fn emit_steps(slots: &PipelineSlots, args: &ImportArgs, _output_dir: &std::path:
             }
         }
 
+        // A layout for metadata that was imported rather than synthesized.
+        // `generate metadata` writes its own through `layout-output`; a
+        // converted or native slab has records and no layout, so one is
+        // derived from it — from the `schema` namespace `transform convert`
+        // records, which is why the source is the converted slab and not
+        // the extract that follows (an extract carries no namespaces).
+        if meta.metadata_all.step_id() != "generate-metadata" {
+            steps.push(Step {
+                id: "generate-metadata-layout".into(),
+                run: "generate metadata-layout".into(),
+                description: Some("Derive the metadata field layout (names and types)".into()),
+                after: if meta.metadata_all.is_materialized() {
+                    vec![meta.metadata_all.step_id().into()]
+                } else {
+                    vec![]
+                },
+                per_profile: false,
+                phase: 0,
+                finalize: false,
+                options: vec![
+                    ("source".into(), meta.metadata_all.path().into()),
+                    ("output".into(), format!("{}metadata_layout.slab", args.profile_prefix())),
+                ],
+            });
+        }
+
         // extract-metadata: only when metadata_content has its own step
         // (i.e., step_id is "extract-metadata", not shared with metadata_all)
         if meta.metadata_content.step_id() == "extract-metadata" {
@@ -2149,6 +2175,31 @@ fn emit_steps(slots: &PipelineSlots, args: &ImportArgs, _output_dir: &std::path:
         });
     }
 
+    // The label audit: each partition against the default profile it
+    // was cut from — counts, payloads, and its ground truth against the
+    // filtered ground truth of the queries it stands for. A per-profile
+    // template, like the partition KNN it follows: a partition's ground
+    // truth is computed by the re-expansion that runs after
+    // `partition-profiles`, so a dataset-level step placed after that
+    // one would run before any partition had a truth to compare. It has
+    // "partition" in its id, which is what keeps it to partition
+    // profiles.
+    if wants_partition_verify && slots.knn.is_some() && slots.metadata.is_some() {
+        steps.push(Step {
+            id: "verify-partition-audit".into(),
+            run: "verify partition-profiles".into(),
+            description: Some("Audit the partition profile against the default profile".into()),
+            after: vec!["verify-knn-partition".into()],
+            per_profile: true,
+            phase: 1,
+            finalize: false,
+            options: vec![
+                ("profile".into(), "${profile_name}".into()),
+                ("indices".into(), "${profile_dir}neighbor_indices.ivecs".into()),
+            ],
+        });
+    }
+
     let is_simple_synth = args.synthesis_mode == "simple-int-eq" && args.synthesize_metadata;
     // ── Predicate verification ───────────────────────────────────────
     // verify-predicates-sqlite: SQLite oracle verification of R
@@ -2469,15 +2520,13 @@ fn profile_views(slots: &PipelineSlots, args: &ImportArgs, _output_dir: &std::pa
     if let Some(ref meta) = slots.metadata {
         views.push(("metadata_content".into(), meta.metadata_content.path().into()));
         views.push(("metadata_predicates".into(), meta.predicates.path().into()));
-        // The optional `metadata_layout` facet — the field schema in its own
-        // standalone slab. Only declared when the `generate metadata` step
-        // actually produces it (via `layout-output`); imported/converted
-        // metadata (step id `convert-metadata` or an identity source) does
-        // not yet emit a standalone layout, so no view is declared for it.
-        if meta.metadata_all.step_id() == "generate-metadata" {
-            views.push(("metadata_layout".into(),
-                format!("{}metadata_layout.slab", args.profile_prefix())));
-        }
+        // The `metadata_layout` facet — the field schema in its own
+        // standalone slab. Synthesized metadata writes it from `generate
+        // metadata` (`layout-output`); imported metadata gets it from the
+        // `generate-metadata-layout` step. Either way a step produces it,
+        // so the view never dangles.
+        views.push(("metadata_layout".into(),
+            format!("{}metadata_layout.slab", args.profile_prefix())));
     }
 
     if let Some(ref knn) = slots.knn {

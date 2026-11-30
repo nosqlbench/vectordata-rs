@@ -304,9 +304,9 @@ therefore a callback — `bind_each` — which allocates nothing and hands
 values over rather than returning them. The buffer form remains for
 callers wanting random access, scoped to a single record.
 
-**A predicate binder needs two inputs.** A predicate says what it
-constrains and not what type that is, so `PredicateBinder::compile`
-takes the sample predicate *and* the metadata layout. This is what makes
+**Predicate binding needs two inputs.** A predicate says what it
+constrains and not what type that is, so binding takes the predicates
+*and* the metadata layout: `PredicateBinder::compile(template, layout)`. This is what makes
 OT-B enforceable rather than advisory: the parameter's type is read from
 the field's position in the layout, and there is no path by which a
 comparand's variant could supply it.
@@ -347,3 +347,175 @@ whether a subset is the template's business.
 `schema`, `layout` and `survey` today, so there is nothing to collide
 with. Kept in this section rather than deleted because it was a real
 question and the answer is a fact someone will want to re-check.
+
+## 13. The layout, from what the dataset declares
+
+**Status:** implemented. Added for nmbrs SRD-115 (predicated vector
+search), whose prepared statements are type-checked before the first
+cycle and so cannot rest on a layout inferred from one record.
+
+OT-11 said the schema is authoritative where a facet publishes one and
+left reading it to the caller "until a schema-namespace reader exists".
+`Layout::discover` was therefore the only constructor, and it has three
+weaknesses that a construction-time type proof cannot tolerate: a field
+null in record 0 is typed as null, a field record 0 lacks is not in the
+layout, and a container's element type is unknown.
+
+**OT-18.** A layout is **resolved, not discovered**.
+`Layout::resolve(view)` takes the strongest source the dataset offers
+and reports which it used (`LayoutSource`):
+
+| Order | Source | Gives |
+|---|---|---|
+| 1 | the `metadata_layout` facet | names, types, container element types |
+| 2 | the content slab's `layout` namespace | the same bytes, where a rebuild did not drop them |
+| 3 | the content slab's `schema` namespace | names and types as a converter recorded them; containers open |
+| 4 | the first record | what one record shows |
+
+The first three are *declared*. A caller that requires a proof asks
+`layout.source().is_declared()` and `layout.unproven()`; the policy —
+warn, or refuse — is the caller's, because whether a weak layout is
+acceptable depends on what is built on it.
+
+**OT-19.** A layout is **one record**: every field present, in order,
+at its type's default value — a record's `fingerprint`. This is what
+the `layout` namespace has held since it was introduced, so no dataset
+is rewritten. For the fingerprint to keep every field's type, every
+record type has a value kind of its own: `Decimal`, `Varint` and
+validated text gained theirs on 2026-11-30, where they had decoded to
+another tag's value and a layout would have retyped them. A layout from
+a schema, which names types and holds no value, is written with
+`MValue::default_for`.
+
+**OT-20.** A container's element type is stated by **one element**. A
+list whose elements all have one type keeps one of them in the
+exemplar; an empty list, or one whose elements disagree, keeps none and
+reads as undetermined. An array always states its element tag. This is
+the answer to OT-A's "only a value knows what it holds": the layout is
+a value.
+
+**OT-21.** A declared layout is **checked against the records it is
+published beside** when it is resolved: the same field names in the
+same order, no value of a type its field does not have, with a null
+admitted anywhere. One page of the content facet. A layout that does
+not describe its records is refused by name
+(`BindError::LayoutMismatch`) rather than met as wrong values later.
+
+**OT-22.** Every record of a facet has the layout's fields. A null is a
+field present with the null tag; an *absent* field is a record with a
+different layout, and `Binder::bind_each` refuses it. The converter
+writes every column of every row, null or not, so this holds for
+converted metadata by construction.
+
+**OT-23.** Converted and imported metadata **publish a layout**.
+`generate metadata-layout` derives the standalone slab from the
+converted slab's `schema` namespace, and `import` adds the step. Before
+this only synthesized metadata had one, which left the reference
+predicated dataset — converted from parquet, then reordered by an
+extract that carries no namespace — with nothing but its first record.
+
+### Acceptance
+
+| # | Case | Expect |
+|---|---|---|
+| 17 | field null in record 0, layout facet present | typed from the layout |
+| 18 | list empty in record 0, exemplar holds an element | element type known |
+| 19 | no layout facet, `layout` namespace present | used, and reported as such |
+| 20 | `schema` namespace only | fields typed; containers reported unproven |
+| 21 | nothing declared | first record; `unproven()` names null and empty fields |
+| 22 | layout with a renamed, retyped, missing or extra field | refused, naming the field |
+| 23 | layout facet declared and empty | refused, not silently inferred |
+| 24 | every `TypeTag` through a layout | each at its own bind type |
+| 25 | converted metadata through the pipeline | resolves from the facet; every record binds |
+
+## 14. Nullability, as the dataset declares it
+
+**Status:** implemented. Added for nmbrs SRD-115 D-11: a consumer
+reads a field at its declared type with no null test, and refuses at
+construction a field that does not promise it never holds one.
+
+**OT-24.** A layout states, per field, **whether it may hold a null**:
+never null, nullable, or unknown (`Layout::nullability`,
+`Nullability`). It is a declaration by whoever wrote the records, not
+an inference from them.
+
+**OT-25.** The declaration is the converter's **schema record**: the
+column names, types and `nullable` flags taken from the source file's
+own schema. For converted data *never null* is true by construction,
+because the converter writes a null-tagged field only for a column its
+source declares nullable.
+
+**OT-26.** The schema record is **published beside the layout**. The
+exemplar record types the fields (OT-19) and cannot say whether a
+field may be null — a null is a value, not a type. So `generate
+metadata-layout` writes the source's schema record into the layout
+slab's `schema` namespace, and `generate metadata` writes one for the
+fields it synthesizes, all never null. `Layout::resolve` reads it from
+beside whichever exemplar it used.
+
+**OT-27.** A layout with no schema beside it, and a layout learned
+from a record, report **unknown** for every field — not "never". One
+record without a null says nothing about the rest.
+
+**OT-28.** A declaration the records contradict is **refused when the
+layout is resolved**: a schema naming other fields than the layout it
+sits beside, and a field declared never null that is null in the
+facet's first record.
+
+**OT-29.** Nothing checks the declaration on the read path. Proving it
+independently is a read of every record of the content facet; see
+[srd-ground-truth-rows.md](srd-ground-truth-rows.md) §8.
+
+| # | Case | Expect |
+|---|---|---|
+| 26 | layout facet with a schema beside it | nullability per field, types from the exemplar |
+| 27 | layout facet alone; first record | unknown for every field |
+| 28 | content slab's schema namespace | nullability per field |
+| 29 | field declared never null, null in record 0 | refused |
+| 30 | schema naming other fields | refused |
+| 31 | converted metadata through the pipeline | nullability equals the source schema's |
+
+## 15. Predicate binding, consolidated (2026-11-30)
+
+A review of work in progress against what was already built found
+three parallel variations of designs in this document, and they were
+folded back into it. What stands:
+
+**OT-30.** There is **one representation of a predicate without its
+values**: `veks_anode::pnode::template::PredicateTemplate`, a predicate
+tree whose comparands are slots, pinned or open. Generation fills one;
+a published set records one in its schema sidecar; a form's statement
+text is rendered from one. A null-placeholder predicate is not a second
+representation of it.
+
+**OT-31.** There is **one census of predicate structure**:
+`vectordata::predicate_forms::FormCensus`. It is what `analyze
+predicate-forms` reports and what `veks check` holds PS-23 to, and it
+is in the library so that a consumer reads the same census before a run
+that the toolkit verified at publication. It gives each form's rendered
+text, key, template, counts and index needs, and the form of each
+predicate by ordinal.
+
+**OT-32.** `PredicateBinder` (OT-14) compiles from a **template and the
+layout**, and binds in **canonical order** — the order of
+`veks_anode::pnode::shape`, which is also the order of a form's
+template. One binder therefore serves every predicate of a form,
+however each wrote its conditions, and `PredicateForm::binder(layout)`
+yields it. A form that is not a flat conjunction, or names a field the
+layout lacks, is refused when its binder is asked for, with the form's
+count behind the refusal.
+
+**OT-33.** Values are handed over **as the record holds them**: a
+`scan::Field` for a record field, a `Comparand` for a predicate, each
+beside the `BindType` its parameter binds as. An owned, typed value of
+this crate's own was built and removed: converting a value to a
+driver's type is the adapter's (§9), and a second value type beside
+`MValue`, `Field` and `Comparand` was one more thing to keep in step
+with all three. A caller that keeps a record past the read holds its
+bytes (`RecordFacet::record_shared`) and binds from them.
+
+**OT-34.** Dialect text is the adapter's. It renders a predicate's text
+by walking a `PredicateTemplate`, and a record's by a `RecordCodec` of
+its own over the layout record; the packaged vernaculars stay reachable
+by name through `codec_by_name` (OT-15), which remains the one
+dispatch.

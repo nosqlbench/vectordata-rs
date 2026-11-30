@@ -892,11 +892,15 @@ pub fn run_steps(
 
 
 /// Build a `StepRecord` from a `CommandResult`.
-/// A produced path as the progress log records it: relative to the
-/// workspace when it lies inside it, so a record reads the same from
-/// any working directory and `veks check` can find the file; absolute
-/// otherwise.
-fn workspace_relative(path: &Path, workspace: &Path) -> String {
+/// A path as a record names it: relative to the workspace when it lies
+/// inside it, so a record reads the same from any working directory and
+/// `veks check` can find the file; absolute otherwise.
+///
+/// Used for what the progress log records and for every path a
+/// pipeline writes *into a published file* — a slab's schema record,
+/// a survey report. Those travel with the dataset; the directory it
+/// was built in is the builder's business and must not.
+pub(crate) fn workspace_relative(path: &Path, workspace: &Path) -> String {
     match path.strip_prefix(workspace) {
         Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
         _ => path.to_string_lossy().into_owned(),

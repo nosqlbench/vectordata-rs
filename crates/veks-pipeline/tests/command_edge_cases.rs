@@ -2638,7 +2638,7 @@ const ALL_COMMANDS: &[&str] = &[
     "download bulk", "download huggingface",
     // generate
     "generate dataset", "generate derive", "generate from-model",
-    "generate metadata", "generate predicates", "generate shuffle",
+    "generate metadata", "generate metadata-layout", "generate predicates", "generate shuffle",
     "generate sketch", "generate dataset-log-jsonl",
     "generate variables-json", "generate vectors",
     // merkle

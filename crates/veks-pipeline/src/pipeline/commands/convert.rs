@@ -669,7 +669,7 @@ Convert with explicit source format override:
         // parsing any MNode records. Vector records instead carry their
         // element type, which a slab sink declares in its sidecar.
         let schema_sidecar = build_schema_sidecar(
-            &source_path, source_format, to_format, facet, record_count,
+            &source_path, &ctx.workspace, source_format, to_format, facet, record_count,
         );
 
         // Open sink
@@ -1123,6 +1123,7 @@ fn humanize_count_short(n: u64) -> String {
 /// namespace and emits a content-only file as before.
 fn build_schema_sidecar(
     source_path: &Path,
+    workspace: &Path,
     source_format: VecFormat,
     to_format: VecFormat,
     facet: Option<veks_core::formats::StandardFacet>,
@@ -1144,7 +1145,9 @@ fn build_schema_sidecar(
     }
 
     let fields = ParquetMnodeReader::probe_schema(source_path).ok()?;
-    let source = format!("parquet:{}", source_path.display());
+    // Named relative to the workspace: the record is published with the
+    // slab, and where the dataset was built is not part of it.
+    let source = format!("parquet:{}", crate::pipeline::runner::workspace_relative(source_path, workspace));
     let mut schema = vectordata::metadata_schema::MetadataSchema::new(source, fields);
     if let Some(n) = record_count {
         schema = schema.with_record_count(n);

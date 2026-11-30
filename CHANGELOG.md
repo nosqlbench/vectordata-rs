@@ -18,6 +18,10 @@
   wizard and the schema sidecar's template text now use it; the two
   places that rendered a null-placeholder predicate and replaced
   `NULL` with `?` are gone.
+- **A layout as a record.** `Layout::exemplar()` gives the layout
+  record — every field at its type's default value — for a rendering
+  codec to write a column list or a values tuple from before any
+  record is read.
 - **Breaking: decimal, arbitrary-precision integer and validated text
   are value kinds.** `MValue::Decimal { scale, unscaled }`,
   `MValue::Varint(bytes)` and `MValue::TextValidated(text)` are new
@@ -40,6 +44,11 @@
   RecordCodec>` and `&C` now implement `RecordCodec`, so
   `facet.decode(codec_by_name("cql")?)` works as `facet.decode(Text(..))`
   does. Before, a by-name codec could only be called on bytes by hand.
+- **A layout declares which fields are never null.**
+  `Layout::nullability()` gives never null, nullable or unknown per
+  field, from the converter's schema record, which `generate
+  metadata-layout` and `generate metadata` now publish in the layout
+  slab's `schema` namespace beside the type exemplar.
 - **Predicate shapes.** `veks_anode::pnode::shape` defines a flat
   conjunction's conditions in canonical order and the stable,
   label-safe key for them, `field.access` joined by `_`
@@ -50,6 +59,26 @@
   `veks_apicore::records::SharedBytes`: a record's bytes behind a
   shared owner instead of a borrow — the mapping itself when the record
   is mapped, so nothing is copied or allocated.
+- **A metadata layout is resolved from what the dataset declares.**
+  `vectordata::binding::Layout::resolve(view)` reads the field names and
+  bind types of a profile's `metadata_content` records from the
+  `metadata_layout` facet, then the content slab's `layout` namespace,
+  then its `schema` namespace, and only then from the first record.
+  `Layout::source()` says which was used and `Layout::unproven()` names
+  the fields whose type that source could not establish (a field null
+  in the first record, a container with no element type). A declared
+  layout is checked against the facet's first record and refused with
+  `BindError::LayoutMismatch` when it does not describe it.
+  `BindType::of_value` types one wire value, including what a container
+  holds. `Layout::from_exemplar`, `Layout::from_schema` and
+  `Layout::check_record` are the parts.
+- **`generate metadata-layout`** derives a metadata slab's layout and
+  writes the standalone slab behind the `metadata_layout` facet, from
+  the slab's `layout` namespace, its `schema` namespace, or a scan of
+  its records. `veks prepare import` adds the step and declares the
+  facet for converted and imported metadata, which had no layout
+  before; an existing dataset gains one by adding the step, with
+  nothing upstream made stale.
 - `TypeTag::ALL` and `TypeTag::from_name` complete the tag surface.
 - **`veks merkle compare --left <dir> --right <dir>`** compares two
   directory hierarchies by their merkle trees, file for file by path
@@ -146,12 +175,25 @@
   (with `vvec_index_path` and `vvec_index_is_current`): the code every
   path above writes an index through.
 
+### Fixed
+
+- **Published slabs no longer record where a dataset was built.** A
+  converted slab's schema record and the survey report embedded in a
+  predicate slab named their source by absolute path when the pipeline
+  ran from outside the dataset directory. Both are now recorded
+  relative to the workspace.
+
 ### Changed
 
 - **Reading a mapped slab record no longer allocates.** Each read
   copied the page's four-byte size header out of the mapping; it is
   now read in place.
 - `OpType` implements `Hash`.
+- **`Layout::discover` types containers from the first record's
+  values.** A list whose elements all have one type is a list of that
+  type, where it was reported with no element type before; an empty or
+  mixed container is still undetermined. `Layout` now records its
+  `LayoutSource` and compares with `==`.
 - **The explorer's power iteration runs across cores.** Each pass over
   the sample is summed in fixed-size tasks in a fixed order, so the
   components are the same bits at any thread count. Components stop at

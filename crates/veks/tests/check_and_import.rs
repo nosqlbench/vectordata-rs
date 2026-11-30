@@ -455,6 +455,48 @@ fn import_synthesized_metadata_declares_layout_facet() {
     );
 }
 
+/// Imported metadata declares the `metadata_layout` facet too, produced
+/// by a `generate metadata-layout` step that reads the converted slab —
+/// the one that carries the source file's schema — and runs after the
+/// conversion.
+#[test]
+fn import_converted_metadata_declares_layout_facet() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.fvecs");
+    let query = dir.path().join("query.fvecs");
+    let meta = dir.path().join("meta");
+    write_fvec(&base, 100, 3);
+    write_fvec(&query, 10, 3);
+    write_parquet_dir(&meta);
+
+    let out = dir.path().join("dataset");
+    let mut args = default_args("converted-layout", &out);
+    args.base_vectors = Some(base);
+    args.query_vectors = Some(query);
+    args.metadata = Some(meta);
+
+    veks::prepare::import::run(args);
+
+    let yaml = read_yaml(&out);
+    let config = vectordata::dataset::DatasetConfig::load(&out.join("dataset.yaml"))
+        .expect("load generated dataset.yaml");
+    let step = config
+        .upstream
+        .as_ref()
+        .and_then(|u| u.steps.as_ref())
+        .and_then(|steps| steps.iter().find(|s| s.id.as_deref() == Some("generate-metadata-layout")))
+        .unwrap_or_else(|| panic!("a generate-metadata-layout step:\n{yaml}"));
+    assert_eq!(step.run, "generate metadata-layout");
+    assert_eq!(step.after, ["convert-metadata"], "reads what the conversion wrote");
+    assert!(yaml.contains("source: ${cache}/metadata_all.slab"), "reads the converted slab:\n{yaml}");
+    assert!(yaml.contains("metadata_layout: profiles/base/metadata_layout.slab")
+        || yaml.contains("metadata_layout.slab"), "declares the facet:\n{yaml}");
+    assert!(
+        vectordata::dataset::conformance::validate_conformance(&config).is_ok(),
+        "the generated dataset.yaml must conform to the facet spec",
+    );
+}
+
 #[test]
 fn import_no_filtered_skips_filtered_knn() {
     let dir = tempfile::tempdir().unwrap();
@@ -561,10 +603,27 @@ fn check_publish_missing() {
 #[test]
 fn check_publish_invalid_scheme() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".publish_url"), "https://not-s3/\n").unwrap();
+    std::fs::write(dir.path().join(".publish_url"), "ftp://no-transport/\n").unwrap();
 
     let result = check::publish_url::check(dir.path(), &[]);
-    assert!(!result.passed, "wrong scheme should fail");
+    assert!(!result.passed, "a scheme with no push transport should fail");
+}
+
+/// A binding to a local directory is a valid publish target: the push
+/// engine has a `file://` transport, and the check accepts every scheme
+/// the engine does.
+#[test]
+fn check_publish_accepts_a_local_directory_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".publish_url"), "file:///srv/publish/root\n").unwrap();
+
+    let result = check::publish_url::check(dir.path(), &[]);
+    assert!(result.passed, "file:// binding should pass: {:?}", result.messages);
+    assert!(
+        result.messages.iter().any(|m| m.contains("file:///srv/publish/root/") && m.contains("transport: file")),
+        "the check names the binding and its transport: {:?}",
+        result.messages
+    );
 }
 
 #[test]
@@ -864,7 +923,7 @@ fn check_publish_url_parse_edge_cases() {
     assert!(check::publish_url::parse_publish_url("").is_err());
     assert!(check::publish_url::parse_publish_url("s3://").is_err());
     assert!(check::publish_url::parse_publish_url("s3:///no-bucket").is_err());
-    assert!(check::publish_url::parse_publish_url("http://wrong-scheme").is_err());
+    assert!(check::publish_url::parse_publish_url("ftp://wrong-scheme/path").is_err());
     assert!(check::publish_url::parse_publish_url("just-text").is_err());
 }
 
@@ -1901,6 +1960,7 @@ fn import_full_pipeline_all_features() {
         "extract-base",
         "count-base",
         "convert-metadata",
+        "generate-metadata-layout",
         "extract-metadata",
         "survey-metadata",
         "generate-predicates",
@@ -2071,7 +2131,7 @@ fn project_artifacts_every_registered_command_no_panic() {
         "generate predicates", "generate shuffle",
         "generate sketch", "generate vectors", "generate vvec-index",
         // merkle
-        "merkle create", "merkle diff", "merkle path", "merkle spoilbits",
+        "merkle compare", "merkle create", "merkle diff", "merkle path", "merkle spoilbits",
         "merkle spoilchunks", "merkle summary", "merkle treeview", "merkle verify",
         // query
         "query json", "query records",

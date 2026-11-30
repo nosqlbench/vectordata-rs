@@ -1049,6 +1049,56 @@ fn e2e_metadata_pipeline() {
     // No filtered KNN (no_filtered=true)
     assert!(!out.join("profiles/default/prefiltered_neighbor_indices.ivec").exists(),
         "filtered KNN should not be produced with no_filtered=true");
+
+    // The layout: converted metadata publishes one, derived from the
+    // schema the conversion recorded, and a consumer resolves it from
+    // the facet rather than inferring it from the first record. The
+    // extract reordered the records and carried no namespace across,
+    // so this is the only place the schema survives.
+    use vectordata::binding::{Binder, Layout, LayoutSource};
+    let group = vectordata::TestDataGroup::load(out.to_str().unwrap()).unwrap();
+    let view = group.profile("default").unwrap();
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::LayoutFacet);
+    assert!(layout.unproven().is_empty(), "every field typed: {:?}", layout.unproven());
+    let schema_bytes = slabtastic::SlabReader::open_namespace(
+        out.join(".cache/metadata_all.slab"),
+        Some(vectordata::metadata_schema::SCHEMA_NAMESPACE),
+    )
+    .unwrap()
+    .get(0)
+    .unwrap();
+    let schema = vectordata::metadata_schema::MetadataSchema::from_json_bytes(&schema_bytes).unwrap();
+    assert_eq!(
+        layout.names(),
+        schema.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+        "the layout names the source's columns, in order"
+    );
+    // And which fields are never null is the source schema's word,
+    // carried into the layout facet beside the types.
+    use vectordata::binding::Nullability;
+    assert_eq!(
+        layout.nullability(),
+        schema
+            .fields
+            .iter()
+            .map(|f| if f.nullable { Nullability::Nullable } else { Nullability::NeverNull })
+            .collect::<Vec<_>>()
+    );
+    assert!(layout.nullability().contains(&Nullability::NeverNull), "the fixture has a non-nullable column");
+    // Every record of the reordered facet has that layout and binds
+    // every field through it.
+    let content = view.open_facet_records("metadata_content").unwrap();
+    let binder = Binder::all(&layout);
+    let count = content.count().unwrap();
+    assert!(count > 0);
+    for ordinal in 0..count {
+        let record = content.record_bytes(ordinal).unwrap();
+        layout.check_record(&record).unwrap_or_else(|e| panic!("record {ordinal}: {e}"));
+        let mut bound = 0;
+        binder.bind_each(&record, |_, _| bound += 1).unwrap();
+        assert_eq!(bound, layout.names().len(), "record {ordinal}");
+    }
 }
 
 /// E2E Config 14: Metadata with fraction — both vectors and metadata subset.
@@ -1806,6 +1856,43 @@ fn e2e_partition_profiles_full_pipeline() {
 
     // Default profile KNN should exist
     assert!(out.join("profiles/default/neighbor_indices.ivecs").exists());
+
+    // The pipeline ran the label audit itself, after the partitions'
+    // own ground truth was computed: it compared every query, which it
+    // could not have done before those files existed.
+    let audit_step = config.upstream.as_ref()
+        .and_then(|u| u.steps.as_ref())
+        .and_then(|steps| steps.iter().find(|s| s.id.as_deref() == Some("verify-partition-audit")))
+        .expect("the import declares the label audit");
+    assert_eq!(audit_step.run, "verify partition-profiles");
+    assert!(audit_step.per_profile, "one audit per partition, after that partition's ground truth");
+    let (progress, _) = veks_pipeline::pipeline::progress::ProgressLog::load(
+        &veks_pipeline::pipeline::progress::ProgressLog::path_for_dataset(&dataset_yaml),
+    )
+    .expect("the pipeline's progress log");
+    for name in &partition_names {
+        let ran = progress.steps.iter().find(|(id, _)| id.contains("verify-partition-audit") && id.contains(*name));
+        let (id, record) = ran.unwrap_or_else(|| {
+            panic!("the label audit ran for partition {name}; steps: {:?}", progress.steps.keys().collect::<Vec<_>>())
+        });
+        assert_eq!(record.status, veks_pipeline::pipeline::command::Status::Ok, "{id}");
+        assert!(record.message.contains("1 partition profile(s)") && !record.message.contains(" 0 queries compared"),
+            "{id} compared the partition's queries with the filtered ground truth: {}", record.message);
+    }
+
+    // The partitions the pipeline built are consistent with the default
+    // profile they were cut from, by every check of the label audit:
+    // counts, payloads, and each partition's ground truth against the
+    // filtered ground truth of the queries it stands for.
+    {
+        use veks_pipeline::pipeline::commands::verify_partitions::{AuditOptions, audit_label_dataset};
+        let report = audit_label_dataset(&out, AuditOptions { fail_fast: false, ..Default::default() }, &mut |_, _, _| {})
+            .expect("the dataset is a label dataset");
+        assert!(report.passed(), "the label audit found:\n{}", report.failures.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("\n"));
+        assert_eq!(report.partitions, partition_count);
+        assert_eq!(report.shared, 0, "every partition holds the queries carrying its label");
+        assert_eq!(report.compared, 10, "every one of the ten queries had its partition truth compared");
+    }
 
     // Finalize artifacts
     assert!(out.join("dataset.json").exists());

@@ -18,7 +18,7 @@ use rand::SeedableRng;
 use rand::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use vectordata::formats::mnode::{MNode, MValue};
+use vectordata::formats::mnode::{MNode, MValue, TypeTag};
 
 use crate::pipeline::command::{
     ArtifactManifest, CommandDoc, CommandOp, CommandResult, OptionDesc, OptionRole,
@@ -40,10 +40,9 @@ fn error_result(msg: impl Into<String>, start: Instant) -> CommandResult {
 pub const LAYOUT_NAMESPACE: &str = "layout";
 
 /// The metadata layout (schema) bytes for a set of integer metadata
-/// fields: the structural fingerprint (field names + types, values
-/// defaulted) of one record, serialized as anode `MNode` bytes. Opaque to
-/// the pipeline — callers decode with an `anode` implementation. Two
-/// metadata artifacts are schema-compatible iff these bytes match
+/// fields: the structural fingerprint of one record (field names +
+/// types, values defaulted), as `vectordata::binding::Layout` reads it.
+/// Two metadata artifacts are schema-compatible iff these bytes match
 /// byte-for-byte.
 pub fn metadata_layout_bytes(field_names: &[String]) -> Vec<u8> {
     let mut schema = MNode::new();
@@ -51,6 +50,23 @@ pub fn metadata_layout_bytes(field_names: &[String]) -> Vec<u8> {
         schema.insert(name.clone(), MValue::Int32(0));
     }
     schema.fingerprint().to_bytes()
+}
+
+/// The schema record for a set of synthesized integer fields: every
+/// field a 32-bit integer and never null, which is what this command
+/// writes. Published beside the layout so a consumer can read each
+/// field at its type with no null test.
+pub fn metadata_schema_bytes(field_names: &[String], count: usize) -> Result<Vec<u8>, String> {
+    use vectordata::metadata_schema::{MetadataSchema, SchemaField};
+    MetadataSchema::new(
+        "generate metadata",
+        field_names
+            .iter()
+            .map(|name| SchemaField { name: name.clone(), type_name: TypeTag::Int32.name().into(), nullable: false })
+            .collect(),
+    )
+    .with_record_count(count as u64)
+    .to_json_bytes()
 }
 
 fn resolve_path(s: &str, workspace: &Path) -> std::path::PathBuf {
@@ -320,6 +336,17 @@ compatible with `generate predicates` and `compute evaluate-predicates`.
             };
             if let Err(e) = lw.add_record(&metadata_layout_bytes(&field_names)) {
                 return error_result(format!("write layout record: {}", e), start);
+            }
+            // The schema beside it: which fields are never null.
+            let schema = match metadata_schema_bytes(&field_names, count) {
+                Ok(s) => s,
+                Err(e) => return error_result(e, start),
+            };
+            if let Err(e) = lw.start_namespace(vectordata::metadata_schema::SCHEMA_NAMESPACE) {
+                return error_result(format!("open layout schema namespace: {}", e), start);
+            }
+            if let Err(e) = lw.add_record(&schema) {
+                return error_result(format!("write layout schema: {}", e), start);
             }
             if let Err(e) = lw.finish() {
                 return error_result(format!("finalize layout slab: {}", e), start);

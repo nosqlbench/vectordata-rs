@@ -420,6 +420,7 @@ fn binding_a_remote_facet_does_not_download_it() {
 // ── cases 7, 8, 15: predicate binding ──────────────────────────────
 
 use vectordata::binding::PredicateBinder;
+use vectordata::formats::pnode::template::PredicateTemplate;
 use vectordata::formats::pnode::{Comparand, FieldRef, OpType, PNode, PredicateNode, ConjugateNode, ConjugateType};
 
 fn pred(field: &str, op: OpType, c: Comparand) -> PNode {
@@ -462,7 +463,7 @@ fn a_predicate_binds_parameters_rather_than_inlining_them() {
         pred("created", OpType::Ge, Comparand::Int(0)),
         pred("tag", OpType::Eq, Comparand::Text(String::new())),
     ]);
-    let binder = PredicateBinder::compile(&template, &layout).unwrap();
+    let binder = PredicateBinder::compile(&PredicateTemplate::of(&template), &layout).unwrap();
 
     // The shape, prepared once.
     let c = binder.conditions();
@@ -512,12 +513,14 @@ fn a_parameter_is_typed_from_the_field_not_the_comparand() {
         pred("owner", OpType::Eq, Comparand::Bytes(vec![0u8; 16])),
         pred("id", OpType::Eq, Comparand::Int(0)),
     ]);
-    let binder = PredicateBinder::compile(&template, &layout).unwrap();
+    let binder = PredicateBinder::compile(&PredicateTemplate::of(&template), &layout).unwrap();
     let c = binder.conditions();
 
+    // Conditions come in canonical order, whatever the template's.
+    assert_eq!(c.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(), ["created", "id", "owner"]);
     assert_eq!(c[0].bind_type, BindType::TimestampMillis, "not Int64");
-    assert_eq!(c[1].bind_type, BindType::Uuid, "not Blob");
-    assert_eq!(c[2].bind_type, BindType::Int64);
+    assert_eq!(c[2].bind_type, BindType::Uuid, "not Blob");
+    assert_eq!(c[1].bind_type, BindType::Int64);
 
     // The comparands really are the narrower set — this is what makes
     // the distinction load-bearing rather than theoretical.
@@ -536,7 +539,7 @@ fn a_form_cannot_override_the_dialect_leader_byte() {
     let tmp = tempfile::tempdir().unwrap();
     let layout = typed_layout(tmp.path());
     let template = and(vec![pred("id", OpType::Eq, Comparand::Int(0))]);
-    let binder = PredicateBinder::compile(&template, &layout).unwrap();
+    let binder = PredicateBinder::compile(&PredicateTemplate::of(&template), &layout).unwrap();
 
     let mut m = MNode::new();
     m.insert("id".into(), MValue::Int(5));
@@ -559,7 +562,7 @@ fn a_predicate_of_another_shape_is_refused() {
         pred("created", OpType::Ge, Comparand::Int(0)),
         pred("tag", OpType::Eq, Comparand::Text(String::new())),
     ]);
-    let binder = PredicateBinder::compile(&template, &layout).unwrap();
+    let binder = PredicateBinder::compile(&PredicateTemplate::of(&template), &layout).unwrap();
 
     // Same fields, different operator — a different filter.
     let other = and(vec![
@@ -570,7 +573,31 @@ fn a_predicate_of_another_shape_is_refused() {
         .bind_each(&other.to_bytes_named(), |_, _| {})
         .unwrap_err()
         .to_string();
-    assert!(msg.contains("shape differs"), "{msg}");
+    assert!(msg.contains("differs from the one this binder was compiled against"), "{msg}");
+}
+
+/// One binder serves every predicate of a form: a predicate that wrote
+/// its conditions in another order binds into the same conditions, and
+/// the binder's template is what the filter's text is rendered from.
+#[test]
+fn a_binder_binds_a_predicate_written_in_any_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = typed_layout(tmp.path());
+    let template = and(vec![
+        pred("tag", OpType::Eq, Comparand::Text(String::new())),
+        pred("created", OpType::Ge, Comparand::Int(0)),
+    ]);
+    let binder = PredicateBinder::compile(&PredicateTemplate::of(&template), &layout).unwrap();
+    assert_eq!(binder.template().to_string(), "(created >= ? AND tag = ?)");
+
+    for written in [
+        and(vec![pred("created", OpType::Ge, Comparand::Int(7)), pred("tag", OpType::Eq, Comparand::Text("x".into()))]),
+        and(vec![pred("tag", OpType::Eq, Comparand::Text("x".into())), pred("created", OpType::Ge, Comparand::Int(7))]),
+    ] {
+        let mut bound = Vec::new();
+        binder.bind_each(&written.to_bytes_named(), |c, cs| bound.push((c.field.clone(), cs[0].clone()))).unwrap();
+        assert_eq!(bound, [("created".to_string(), Comparand::Int(7)), ("tag".to_string(), Comparand::Text("x".into()))]);
+    }
 }
 
 /// A predicate that is not a flat conjunction has no parameter list,
@@ -586,7 +613,7 @@ fn a_disjunctive_predicate_is_refused_at_compile_time() {
             pred("id", OpType::Eq, Comparand::Int(2)),
         ],
     });
-    let msg = PredicateBinder::compile(&or, &layout).unwrap_err().to_string();
+    let msg = PredicateBinder::compile(&PredicateTemplate::of(&or), &layout).unwrap_err().to_string();
     assert!(msg.contains("flat conjunction"), "{msg}");
 }
 
@@ -772,4 +799,406 @@ fn the_forms_namespace_constant_is_the_name_written() {
     // Read through the constant rather than the literal.
     assert_eq!(facet.namespace(FORMS_NAMESPACE).count().unwrap(), 1);
     assert_eq!(forms_of(&facet).unwrap()[0].name, "row");
+}
+
+// ── the layout, from what the dataset declares ─────────────────────
+
+use vectordata::binding::LayoutSource;
+
+/// The layout record of a record: its fingerprint.
+fn exemplar_of(record: &[u8]) -> Option<Vec<u8>> {
+    Some(MNode::from_bytes(record).ok()?.fingerprint().to_bytes())
+}
+
+/// The layout record a schema of `(name, type)` fields states.
+fn exemplar_record<S: AsRef<str>>(fields: &[(S, TypeTag)]) -> Vec<u8> {
+    let mut n = MNode::new();
+    for (name, tag) in fields {
+        n.insert(name.as_ref().to_string(), MValue::default_for(*tag));
+    }
+    n.to_bytes()
+}
+use vectordata::metadata_schema::{MetadataSchema, SCHEMA_NAMESPACE, SchemaField};
+
+/// A slab of `records`, then each `(namespace, records)` after it.
+fn slab_with(path: &std::path::Path, records: &[Vec<u8>], namespaces: &[(&str, Vec<Vec<u8>>)]) {
+    let cfg = slabtastic::WriterConfig::new(4096, 4096, 1 << 20, false).unwrap();
+    let mut w = slabtastic::SlabWriter::new(path, cfg).unwrap();
+    for r in records {
+        w.add_record(r).unwrap();
+    }
+    for (name, records) in namespaces {
+        w.start_namespace(name).unwrap();
+        for r in records {
+            w.add_record(r).unwrap();
+        }
+    }
+    w.finish().unwrap();
+}
+
+/// A dataset whose `default` profile declares `facets` (`key: locator`).
+fn declare(dir: &std::path::Path, facets: &[(&str, &str)]) -> std::sync::Arc<dyn vectordata::TestDataView> {
+    let mut yaml = String::from("name: l\nprofiles:\n  default:\n");
+    for (k, v) in facets {
+        yaml.push_str(&format!("    {k}: {v}\n"));
+    }
+    std::fs::write(dir.join("dataset.yaml"), yaml).unwrap();
+    vectordata::TestDataGroup::load(dir.to_str().unwrap()).unwrap().profile("default").unwrap()
+}
+
+/// A record whose first appearance says little: `note` is null and
+/// `tags` is empty. What a first-record layout cannot type.
+fn sparse_first() -> MNode {
+    let mut n = MNode::new();
+    n.insert("id".into(), MValue::Int(1));
+    n.insert("note".into(), MValue::Null);
+    n.insert("tags".into(), MValue::List(vec![]));
+    n
+}
+
+/// A later record of the same facet, with everything present.
+fn full_later() -> MNode {
+    let mut n = MNode::new();
+    n.insert("id".into(), MValue::Int(2));
+    n.insert("note".into(), MValue::Text("seen".into()));
+    n.insert("tags".into(), MValue::List(vec![MValue::Text("a".into()), MValue::Text("b".into())]));
+    n
+}
+
+const CONTENT: (&str, &str) = ("metadata_content", "metadata_content.slab");
+
+/// **The `metadata_layout` facet types every field**, including the
+/// ones the first record cannot: a field null there and a container
+/// empty there. This is the case a construction-time type proof rests
+/// on.
+#[test]
+fn the_layout_facet_types_what_the_first_record_cannot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[sparse_first().to_bytes(), full_later().to_bytes()], &[]);
+    slab_with(&dir.join("metadata_layout.slab"), &[exemplar_of(&full_later().to_bytes()).unwrap()], &[]);
+    let view = declare(dir, &[CONTENT, ("metadata_layout", "metadata_layout.slab")]);
+
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::LayoutFacet);
+    assert!(layout.source().is_declared());
+    assert_eq!(layout.names(), ["id", "note", "tags"]);
+    assert_eq!(
+        layout.types(),
+        [BindType::Int64, BindType::Text, BindType::List(Some(Box::new(BindType::Text)))]
+    );
+    assert!(layout.unproven().is_empty(), "{:?}", layout.unproven());
+
+    // The same facet without a declared layout: the first record is all
+    // there is, and the layout says which fields that leaves open.
+    let inferred = Layout::discover(&view.open_facet_records("metadata_content").unwrap()).unwrap();
+    assert_eq!(inferred.source(), LayoutSource::FirstRecord);
+    assert_eq!(inferred.types(), [BindType::Int64, BindType::Null, BindType::List(None)]);
+    assert_eq!(inferred.unproven(), ["note", "tags"]);
+}
+
+/// The layout facet may be a namespace of the content slab, declared
+/// with the namespace in the locator.
+#[test]
+fn the_layout_facet_may_be_a_namespace_of_the_content_slab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(
+        &dir.join("metadata_content.slab"),
+        &[sparse_first().to_bytes()],
+        &[("layout", vec![exemplar_of(&full_later().to_bytes()).unwrap()])],
+    );
+    let view = declare(dir, &[CONTENT, ("metadata_layout", "metadata_content.slab:layout")]);
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::LayoutFacet);
+    assert_eq!(layout.types()[1], BindType::Text);
+}
+
+/// With no layout facet declared, the content slab's own `layout`
+/// namespace is used, and says so.
+#[test]
+fn an_undeclared_layout_namespace_is_still_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(
+        &dir.join("metadata_content.slab"),
+        &[sparse_first().to_bytes()],
+        &[("layout", vec![exemplar_of(&full_later().to_bytes()).unwrap()])],
+    );
+    let view = declare(dir, &[CONTENT]);
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::LayoutNamespace);
+    assert_eq!(layout.types()[1], BindType::Text);
+    assert!(layout.unproven().is_empty());
+}
+
+/// A converter's `schema` namespace names every column's type, so a
+/// field null in the first record is typed. It does not say what a
+/// container holds, and the layout reports that rather than guessing.
+#[test]
+fn a_schema_namespace_types_fields_and_leaves_containers_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let field = |name: &str, ty: TypeTag| SchemaField { name: name.into(), type_name: ty.name().into(), nullable: true };
+    let schema = MetadataSchema::new(
+        "parquet:/somewhere",
+        vec![field("id", TypeTag::Int), field("note", TypeTag::Text), field("tags", TypeTag::List)],
+    );
+    slab_with(
+        &dir.join("metadata_content.slab"),
+        &[sparse_first().to_bytes()],
+        &[(SCHEMA_NAMESPACE, vec![schema.to_json_bytes().unwrap()])],
+    );
+    let view = declare(dir, &[CONTENT]);
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::SchemaNamespace);
+    assert_eq!(layout.types(), [BindType::Int64, BindType::Text, BindType::List(None)]);
+    assert_eq!(layout.unproven(), ["tags"]);
+}
+
+/// A schema naming a type no record has is refused naming the field —
+/// not turned into a layout with a guess in it.
+#[test]
+fn a_schema_with_an_unknown_type_name_is_refused() {
+    let schema = MetadataSchema::new(
+        "parquet:/somewhere",
+        vec![SchemaField { name: "when".into(), type_name: "timestamptz".into(), nullable: false }],
+    );
+    let msg = Layout::from_schema(&schema).unwrap_err().to_string();
+    assert!(msg.contains("when") && msg.contains("timestamptz"), "{msg}");
+}
+
+/// With nothing declared the first record is the layout, which is every
+/// dataset written before layouts were published.
+#[test]
+fn nothing_declared_falls_back_to_the_first_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[row(1, "a", 1.5).to_bytes()], &[]);
+    let view = declare(dir, &[CONTENT]);
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::FirstRecord);
+    assert!(!layout.source().is_declared());
+    assert_eq!(layout.types(), [BindType::Int64, BindType::Text, BindType::Float64]);
+    assert!(layout.unproven().is_empty(), "a first record with every field present types them all");
+}
+
+/// **A layout that does not describe the records beside it is refused
+/// when it is resolved**, naming the field — a renamed field, a field
+/// of another type, a missing field and an extra one.
+#[test]
+fn a_layout_that_does_not_describe_the_records_is_refused() {
+    let cases: [(&[(&str, TypeTag)], &str); 4] = [
+        (&[("id", TypeTag::Int), ("label", TypeTag::Text), ("score", TypeTag::Float)], "'label' in the layout and 'tag' in the record"),
+        (&[("id", TypeTag::Int), ("tag", TypeTag::Int32), ("score", TypeTag::Float)], "field 'tag' is Int32 in the layout and Text in the record"),
+        (&[("id", TypeTag::Int), ("tag", TypeTag::Text), ("score", TypeTag::Float), ("more", TypeTag::Bool)], "it lacks 'more'"),
+        (&[("id", TypeTag::Int), ("tag", TypeTag::Text)], "a field 'score' at position 2, past the layout's 2 fields"),
+    ];
+    for (fields, expect) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        slab_with(&dir.join("metadata_content.slab"), &[row(1, "a", 1.5).to_bytes()], &[]);
+        slab_with(&dir.join("metadata_layout.slab"), &[exemplar_record(fields)], &[]);
+        let view = declare(dir, &[CONTENT, ("metadata_layout", "metadata_layout.slab")]);
+        match Layout::resolve(&*view) {
+            Err(BindError::LayoutMismatch { source, detail }) => {
+                assert_eq!(source, LayoutSource::LayoutFacet);
+                assert!(detail.contains(expect), "{detail}");
+            }
+            other => panic!("expected a mismatch for {expect}, got {other:?}"),
+        }
+    }
+}
+
+/// A layout facet that is declared and empty is an error naming the
+/// facet. Falling through to the first record would hide that the
+/// dataset's declaration is broken.
+#[test]
+fn a_declared_layout_with_no_record_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[row(1, "a", 1.5).to_bytes()], &[]);
+    slab_with(&dir.join("metadata_layout.slab"), &[], &[]);
+    let view = declare(dir, &[CONTENT, ("metadata_layout", "metadata_layout.slab")]);
+    match Layout::resolve(&*view) {
+        Err(BindError::NoLayout(what)) => assert!(what.contains("metadata_layout"), "{what}"),
+        other => panic!("expected NoLayout, got {other:?}"),
+    }
+}
+
+/// **Every record type survives a layout**, at the type it is: the
+/// layout is read from the wire, so the three tags that decode to
+/// another tag's value keep their own bind type.
+#[test]
+fn a_layout_keeps_every_tag_at_its_own_bind_type() {
+    let fields: Vec<(String, TypeTag)> = TypeTag::ALL.iter().map(|t| (t.name().to_string(), *t)).collect();
+    let layout = Layout::from_exemplar(&exemplar_record(&fields), LayoutSource::LayoutFacet).unwrap();
+    for (i, tag) in TypeTag::ALL.into_iter().enumerate() {
+        assert_eq!(layout.names()[i], tag.name());
+        // A nested record's keys are field names, which the value
+        // knows and the tag alone does not.
+        let expected = match tag {
+            TypeTag::Map => BindType::Map(Some(Box::new(BindType::Text)), None),
+            other => BindType::of_tag(other),
+        };
+        assert_eq!(layout.types()[i], expected, "{tag}");
+    }
+    assert_eq!(layout.types()[TypeTag::Decimal as usize], BindType::Decimal);
+    assert_eq!(layout.types()[TypeTag::Varint as usize], BindType::Varint);
+    // Named only by tag, the containers are the fields left open; a
+    // declared null is a statement and is not.
+    assert_eq!(layout.unproven(), ["list", "map", "array", "set", "typed_map"]);
+}
+
+/// A container's element type comes from the exemplar, for every
+/// container kind.
+#[test]
+fn an_exemplar_states_what_each_container_holds() {
+    let mut inner = MNode::new();
+    inner.insert("x".into(), MValue::Float(1.0));
+    inner.insert("y".into(), MValue::Float(2.0));
+    let mut n = MNode::new();
+    n.insert("list".into(), MValue::List(vec![MValue::Int32(1)]));
+    n.insert("set".into(), MValue::Set(vec![MValue::UuidV7([1; 16])]));
+    n.insert("array".into(), MValue::Array(TypeTag::Half, vec![]));
+    n.insert("map".into(), MValue::Map(inner));
+    n.insert("typed".into(), MValue::TypedMap(vec![(MValue::Int(1), MValue::Bool(true))]));
+    n.insert("mixed".into(), MValue::List(vec![MValue::Int(1), MValue::Text("a".into())]));
+    let layout = Layout::from_exemplar(&exemplar_of(&n.to_bytes()).unwrap(), LayoutSource::LayoutFacet).unwrap();
+    let b = |t: BindType| Some(Box::new(t));
+    assert_eq!(
+        layout.types(),
+        [
+            BindType::List(b(BindType::Int32)),
+            BindType::Set(b(BindType::Uuid)),
+            BindType::List(b(BindType::Float16)),
+            BindType::Map(b(BindType::Text), b(BindType::Float64)),
+            BindType::Map(b(BindType::Int64), b(BindType::Bool)),
+            BindType::List(None),
+        ]
+    );
+    assert_eq!(layout.unproven(), ["mixed"]);
+}
+
+// ── nullability, as the dataset declares it ────────────────────────
+
+use vectordata::binding::Nullability;
+
+fn schema_record(fields: &[(&str, TypeTag, bool)]) -> Vec<u8> {
+    MetadataSchema::new(
+        "parquet:/somewhere",
+        fields
+            .iter()
+            .map(|(name, ty, nullable)| SchemaField { name: (*name).into(), type_name: ty.name().into(), nullable: *nullable })
+            .collect(),
+    )
+    .to_json_bytes()
+    .unwrap()
+}
+
+/// **A layout says which fields are never null, where the dataset
+/// declares it**: from the schema record published beside the layout
+/// facet's exemplar. That is what lets a consumer read a field at its
+/// type with no null test, and refuse a field that does not promise it.
+#[test]
+fn a_layout_declares_which_fields_are_never_null() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[sparse_first().to_bytes(), full_later().to_bytes()], &[]);
+    slab_with(
+        &dir.join("metadata_layout.slab"),
+        &[exemplar_of(&full_later().to_bytes()).unwrap()],
+        &[(
+            SCHEMA_NAMESPACE,
+            vec![schema_record(&[("id", TypeTag::Int, false), ("note", TypeTag::Text, true), ("tags", TypeTag::List, true)])],
+        )],
+    );
+    let view = declare(dir, &[CONTENT, ("metadata_layout", "metadata_layout.slab")]);
+    let layout = Layout::resolve(&*view).unwrap();
+    assert_eq!(layout.source(), LayoutSource::LayoutFacet);
+    assert_eq!(
+        layout.nullability(),
+        [Nullability::NeverNull, Nullability::Nullable, Nullability::Nullable]
+    );
+    // The exemplar still types the fields, the list's elements included.
+    assert_eq!(layout.types()[2], BindType::List(Some(Box::new(BindType::Text))));
+}
+
+/// A layout facet with no schema beside it, and a layout learned from
+/// a record, say nothing about nulls — unknown, not "never".
+#[test]
+fn nullability_is_unknown_where_nothing_declares_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[row(1, "a", 1.5).to_bytes()], &[]);
+    let inferred = Layout::resolve(&*declare(dir, &[CONTENT])).unwrap();
+    assert_eq!(inferred.nullability(), [Nullability::Unknown; 3]);
+
+    slab_with(&dir.join("metadata_layout.slab"), &[exemplar_of(&row(0, "", 0.0).to_bytes()).unwrap()], &[]);
+    let declared = Layout::resolve(&*declare(dir, &[CONTENT, ("metadata_layout", "metadata_layout.slab")])).unwrap();
+    assert_eq!(declared.source(), LayoutSource::LayoutFacet);
+    assert_eq!(declared.nullability(), [Nullability::Unknown; 3]);
+}
+
+/// The content slab's own schema namespace declares nullability too,
+/// whether it is the layout's source or sits beside a layout namespace.
+#[test]
+fn a_schema_namespace_declares_nullability() {
+    let schema = schema_record(&[("id", TypeTag::Int, false), ("tag", TypeTag::Text, false), ("score", TypeTag::Float, true)]);
+    let expected = [Nullability::NeverNull, Nullability::NeverNull, Nullability::Nullable];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[row(1, "a", 1.5).to_bytes()], &[(SCHEMA_NAMESPACE, vec![schema.clone()])]);
+    let layout = Layout::resolve(&*declare(dir, &[CONTENT])).unwrap();
+    assert_eq!((layout.source(), layout.nullability()), (LayoutSource::SchemaNamespace, &expected[..]));
+
+    slab_with(
+        &dir.join("metadata_content.slab"),
+        &[row(1, "a", 1.5).to_bytes()],
+        &[("layout", vec![exemplar_of(&row(0, "", 0.0).to_bytes()).unwrap()]), (SCHEMA_NAMESPACE, vec![schema])],
+    );
+    let layout = Layout::resolve(&*declare(dir, &[CONTENT])).unwrap();
+    assert_eq!((layout.source(), layout.nullability()), (LayoutSource::LayoutNamespace, &expected[..]));
+}
+
+/// **A declaration the records contradict is refused when the layout
+/// is resolved**: a field declared never null that is null in the
+/// facet's first record, and a schema that names other fields than the
+/// layout it is published beside.
+#[test]
+fn a_nullability_declaration_the_records_contradict_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    slab_with(&dir.join("metadata_content.slab"), &[sparse_first().to_bytes()], &[]);
+    let exemplar = exemplar_of(&full_later().to_bytes()).unwrap();
+    let with_schema = |fields: &[(&str, TypeTag, bool)]| {
+        slab_with(&dir.join("metadata_layout.slab"), std::slice::from_ref(&exemplar), &[(SCHEMA_NAMESPACE, vec![schema_record(fields)])]);
+        Layout::resolve(&*declare(dir, &[CONTENT, ("metadata_layout", "metadata_layout.slab")]))
+    };
+
+    match with_schema(&[("id", TypeTag::Int, false), ("note", TypeTag::Text, false), ("tags", TypeTag::List, true)]) {
+        Err(BindError::LayoutMismatch { detail, .. }) => {
+            assert!(detail.contains("field 'note' is declared never null and is null in the record"), "{detail}")
+        }
+        other => panic!("expected a mismatch, got {other:?}"),
+    }
+    match with_schema(&[("id", TypeTag::Int, false), ("label", TypeTag::Text, true), ("tags", TypeTag::List, true)]) {
+        Err(BindError::LayoutMismatch { detail, .. }) => {
+            assert!(detail.contains("names the fields [id, label, tags] and the layout names [id, note, tags]"), "{detail}")
+        }
+        other => panic!("expected a mismatch, got {other:?}"),
+    }
+}
+
+/// What a host shares across threads for the life of a run — a layout,
+/// its binders and the form census — holds no borrow and no facet.
+#[test]
+fn layouts_binders_and_the_census_are_shareable() {
+    fn shareable<T: Clone + Send + Sync + 'static>() {}
+    shareable::<Layout>();
+    shareable::<Binder>();
+    shareable::<PredicateBinder>();
+    shareable::<vectordata::predicate_forms::FormCensus>();
+    shareable::<vectordata::records::SharedBytes>();
 }

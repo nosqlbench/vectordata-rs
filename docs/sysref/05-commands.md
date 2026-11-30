@@ -52,6 +52,7 @@ each run against the synthetic-1k test fixture.
 |---------|-------------|
 | `generate vectors` | Random vector generation (gaussian, uniform) |
 | `generate metadata` | Random integer metadata labels |
+| `generate metadata-layout` | The field layout (names and types) of a converted or imported metadata slab, as the standalone slab behind the `metadata_layout` facet |
 | `generate predicates` | Predicates: random equality (simple-int-eq), survey-driven, or `stratified` — four families covering every selectivity decade from the survey census |
 | `generate vvec-index` | Write the `IDXFOR__` offset index of every variable-length file |
 | `generate shuffle` | Random permutation of vector ordinals |

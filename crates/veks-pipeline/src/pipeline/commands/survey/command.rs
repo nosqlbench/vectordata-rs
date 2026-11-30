@@ -132,10 +132,14 @@ Other formats (ivec metadata, Parquet, NPY) are not supported.
             }
         }
 
-        let report = match survey(&input_path, &cfg, Some(&ctx.ui)) {
+        let mut report = match survey(&input_path, &cfg, Some(&ctx.ui)) {
             Ok(r) => r,
             Err(e) => return err(e, start),
         };
+        // The report is published — embedded in the predicate slab
+        // generated from it — so it names its source relative to the
+        // workspace, not by where the dataset was built.
+        report.source.path = crate::pipeline::runner::workspace_relative(&input_path, &ctx.workspace);
 
         // Emit JSON.
         let json = match serde_json::to_string_pretty(&report) {

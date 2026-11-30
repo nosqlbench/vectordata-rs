@@ -171,6 +171,32 @@ preservation while a test documented the opposite; code and doc now agree.
   content slab's convenience copy survive self-search too, but adds no
   correctness.
 
+**Converted and imported metadata (DONE).** The gap named above —
+`convert-metadata` and identity sources wrote no layout, so the facet was
+declared only for synthesized metadata — is closed by a separate step
+rather than by teaching every producer to write one. `generate
+metadata-layout` derives the standalone `metadata_layout.slab` from the
+converted slab's `schema` namespace (falling back to its `layout`
+namespace when it has one, and to a scan of its records when it has
+neither), and `import` adds the step and declares the facet whenever a
+metadata source is given. It reads the *converted* slab, not the extract,
+because the extract carries no namespace across and the converter's schema
+is the only statement of a column's type that survives a column being null.
+An existing dataset gains a layout by adding that one step: nothing
+upstream of it is made stale.
+
+**The layout is no longer opaque to `vectordata`.** Ruling 7 exposed the
+schema as raw bytes and left decoding to each caller. Binding needs the
+types, so `vectordata::binding::Layout::resolve(view)` now reads them:
+the `metadata_layout` facet first, then the content slab's `layout`
+namespace, then its `schema` namespace, then the first record. The bytes
+are unchanged — one record, every field at its type's default value,
+which is a record's `fingerprint`. Every record type has a value kind
+of its own (`Decimal`, `Varint` and validated text since 2026-11-30),
+so a fingerprint keeps every field's type.
+Byte-for-byte comparison remains the compatibility test (ruling 6).
+See [srd-record-binding-and-forms.md](srd-record-binding-and-forms.md) §13.
+
 ## Stage 3 — standardized facet↔resource spec + conformance enforcement (DONE)
 
 The facet↔file model above is now **standardized in the `vectordata`
