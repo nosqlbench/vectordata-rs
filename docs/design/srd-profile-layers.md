@@ -226,7 +226,7 @@ profiles:
 
   10m-uniform-2-1e-2:                  # a predicate set (PL-2)
     inherits: 10m-unfiltered
-    attributes: { size: 10m, predicates: uniform-2, selectivity: 1e-2, family: uniform, form: topic_l3.eq_citation_percentile.range }
+    attributes: { size: 10m, predicates: uniform-2, selectivity: 1e-2, family: uniform, form: citation_percentile.range_topic_l3.eq }
     metadata_predicates: profiles/10m-uniform-2-1e-2/predicates.slab
     metadata_results: profiles/10m-uniform-2-1e-2/metadata_results.slab
     prefiltered_neighbor_indices: profiles/10m-uniform-2-1e-2/prefiltered_neighbor_indices.ivecs

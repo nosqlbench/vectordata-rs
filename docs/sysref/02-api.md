@@ -1117,7 +1117,7 @@ tessera:size=10m,predicates=uniform-2        AND of two atoms
 tessera:or(10m,20m)                          junctions: and(), or(), not()
 tessera:selectivity=1e-3..1e-2               half-open interval
 tessera:family=uniform*,not(size<10m)        glob, comparison
-tessera:form='topic_l3.eq_citation_percentile.range'   quoted literal
+tessera:form='citation_percentile.range_topic_l3.eq'   quoted literal
 tessera:profile=*                            every profile
 ```
 

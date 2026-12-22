@@ -256,7 +256,7 @@ that motivate it need, extending P-5:
 | `predicates` | identifier | **required** on any profile that declares a predicate facet: the structural class of that facet, `mixed` or `uniform-<n>` (PS-23) |
 | `selectivity` | number | the selectivity level a single-level predicate set was generated **for** (`1e-2`), not what it realised |
 | `selectivity_ladder` | list of numbers | the decades a stratified set was generated for, most to least selective |
-| `form` | identifier | the predicate form of a uniform set as a **derived id**: the fields and access kinds of the form in canonical order joined by `_`, `topic_l3.eq_citation_percentile.range`, so it is an identifier PS-21 can name with; `stratified` for a stratified set |
+| `form` | identifier | the predicate form of a uniform set as a **derived id**: the fields and access kinds of the form in canonical order joined by `_`, `citation_percentile.range_topic_l3.eq`, so it is an identifier PS-21 can name with; `stratified` for a stratified set |
 | `form_shape` | string | the rendered form, `(citation_percentile >= ? AND topic_l3 = ?)`, descriptive and never a naming tag |
 | `forms` | number | how many distinct forms the set holds |
 | `family` | string | the generator family the profile belongs to (P-8, surfaced) |
@@ -375,7 +375,7 @@ subcommands, `explore`, every `veks` command that takes `--dataset` or a
 explorer's picker uses the same parser for its filter box, so what a
 user types there is what they can paste on a command line. On a
 command line a selector with a regex, a glob, or a quoted value is
-itself double-quoted, `"tessera:form='topic_l3.eq_citation_percentile.range'"`,
+itself double-quoted, `"tessera:form='citation_percentile.range_topic_l3.eq'"`,
 and every command's help shows that idiom once.
 
 **PS-15.** `veks check` reports, per dataset:
@@ -430,7 +430,7 @@ profiles:
 
   10m-uniform-2-1e-2:               # named by its tags (PS-21, PS-23)
     inherits: 10m
-    attributes: { size: 10m, predicates: uniform-2, selectivity: 1e-2, family: uniform, form: topic_l3.eq_citation_percentile.range, form_shape: "(citation_percentile >= ? AND topic_l3 = ?)" }
+    attributes: { size: 10m, predicates: uniform-2, selectivity: 1e-2, family: uniform, form: citation_percentile.range_topic_l3.eq, form_shape: "(citation_percentile >= ? AND topic_l3 = ?)" }
     metadata_predicates: profiles/10m-uniform-2-1e-2/predicates.slab
     metadata_results: profiles/10m-uniform-2-1e-2/metadata_results.slab
     postfiltered_neighbor_indices: profiles/10m-uniform-2-1e-2/postfiltered_neighbor_indices.ivecs
@@ -438,7 +438,7 @@ profiles:
 
   10m-uniform-2-1e-3:
     inherits: 10m
-    attributes: { size: 10m, predicates: uniform-2, selectivity: 1e-3, family: uniform, form: topic_l3.eq_citation_percentile.range, form_shape: "(citation_percentile >= ? AND topic_l3 = ?)" }
+    attributes: { size: 10m, predicates: uniform-2, selectivity: 1e-3, family: uniform, form: citation_percentile.range_topic_l3.eq, form_shape: "(citation_percentile >= ? AND topic_l3 = ?)" }
     ...
 ```
 
